@@ -1,0 +1,15 @@
+# Build & dependencies
+target/
+node_modules/
+dist/
+src-tauri/target/
+src-tauri/gen/
+
+# OS & editor
+.DS_Store
+*.log
+.vscode/
+.idea/
+
+# Local notes / plan
+ignore
