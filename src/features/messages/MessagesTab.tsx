@@ -1,0 +1,170 @@
+import { useEffect, useRef, useState } from "react";
+import { useVirtualizer } from "@tanstack/react-virtual";
+import { RefreshCw, AlertTriangle } from "lucide-react";
+import { api } from "../../api/client";
+import { formatPosition, PayloadInspector } from "../../components/PayloadInspector";
+import { extractErrorMessage, useAppStore } from "../../stores/useAppStore";
+import type { BrowseStart, ConnectedSessionInfo, Message } from "../../types/streamhive";
+import { bytesToUtf8, formatTimestamp } from "../../utils/payload";
+
+export function MessagesTab({ session }: { session: ConnectedSessionInfo }) {
+  const { selectedResourceId, setError } = useAppStore();
+  const [messages, setMessages] = useState<Message[]>([]);
+  const [nextCursor, setNextCursor] = useState<string | null>(null);
+  const [selectedIdx, setSelectedIdx] = useState<number | null>(null);
+  const [startKind, setStartKind] = useState<"earliest" | "latest" | "offset" | "timestamp">("earliest");
+  const [offsetVal, setOffsetVal] = useState("0");
+  const [timestampVal, setTimestampVal] = useState("");
+  const [loading, setLoading] = useState(false);
+
+  const parentRef = useRef<HTMLDivElement>(null);
+  const rowVirtualizer = useVirtualizer({
+    count: messages.length,
+    getScrollElement: () => parentRef.current,
+    estimateSize: () => 32,
+    overscan: 12,
+  });
+
+  const browseCap = session.capabilities.browse;
+
+  const fetchPage = async (cursor: string | null, append: boolean) => {
+    if (!selectedResourceId) return;
+    setLoading(true);
+    try {
+      let start: BrowseStart | null = null;
+      if (!cursor) {
+        if (startKind === "earliest") start = { kind: "earliest" };
+        else if (startKind === "latest") start = { kind: "latest" };
+        else if (startKind === "offset") {
+          start = { kind: "offset", offset: Number(offsetVal) || 0 };
+        } else if (startKind === "timestamp") {
+          const ms = Date.parse(timestampVal) || Number(timestampVal) || 0;
+          start = { kind: "timestamp", timestamp_ms: ms };
+        }
+      }
+      const page = await api.browseMessages(session.connection_id, selectedResourceId, {
+        cursor,
+        limit: 100,
+        start,
+      });
+      setMessages((prev) => (append ? [...prev, ...page.items] : page.items));
+      setNextCursor(page.next_cursor ?? null);
+      if (!append) setSelectedIdx(page.items.length > 0 ? 0 : null);
+    } catch (e) {
+      setError(extractErrorMessage(e));
+    } finally {
+      setLoading(false);
+    }
+  };
+
+  useEffect(() => {
+    if (selectedResourceId) {
+      fetchPage(null, false);
+    } else {
+      setMessages([]);
+      setNextCursor(null);
+      setSelectedIdx(null);
+    }
+  }, [session.connection_id, selectedResourceId]);
+
+  if (!selectedResourceId) {
+    return <div className="empty-state">Select a resource in the left sidebar to browse messages.</div>;
+  }
+
+  return (
+    <div style={{ display: "flex", flexDirection: "column", flex: 1, minHeight: 0 }}>
+      {browseCap?.mode === "receive_affects_delivery" && (
+        <div className="banner banner-warn">
+          <span style={{ display: "flex", alignItems: "center", gap: 6 }}>
+            <AlertTriangle size={14} />
+            Browsing this broker uses receive semantics and can affect delivery state, redelivery count, and ordering.
+          </span>
+        </div>
+      )}
+
+      <div className="toolbar">
+        <span className="badge badge-blue mono">{selectedResourceId}</span>
+        <select
+          className="select"
+          value={startKind}
+          onChange={(e) => setStartKind(e.target.value as typeof startKind)}
+        >
+          <option value="earliest">From Earliest</option>
+          <option value="latest">From Latest</option>
+          {browseCap?.seek_offset && <option value="offset">From Offset</option>}
+          {browseCap?.seek_timestamp && <option value="timestamp">From Timestamp</option>}
+        </select>
+        {startKind === "offset" && (
+          <input
+            className="input mono"
+            style={{ width: 90 }}
+            value={offsetVal}
+            onChange={(e) => setOffsetVal(e.target.value)}
+            placeholder="Offset"
+          />
+        )}
+        {startKind === "timestamp" && (
+          <input
+            className="input mono"
+            style={{ width: 190 }}
+            value={timestampVal}
+            onChange={(e) => setTimestampVal(e.target.value)}
+            placeholder="ISO date or epoch ms"
+          />
+        )}
+        <button className="btn btn-primary" onClick={() => fetchPage(null, false)} disabled={loading}>
+          <RefreshCw size={13} /> {loading ? "Loading..." : "Browse"}
+        </button>
+        {nextCursor && (
+          <button className="btn" onClick={() => fetchPage(nextCursor, true)} disabled={loading}>
+            Load Next Page
+          </button>
+        )}
+        <span style={{ marginLeft: "auto", color: "var(--text-muted)", fontSize: 12 }}>
+          {messages.length} loaded
+        </span>
+      </div>
+
+      <div className="split-pane">
+        <div ref={parentRef} className="table-wrap">
+          <div className="msg-row msg-header">
+            <span>Timestamp</span>
+            <span>Position</span>
+            <span>Key</span>
+            <span>Payload Preview</span>
+          </div>
+          <div style={{ height: rowVirtualizer.getTotalSize(), position: "relative" }}>
+            {rowVirtualizer.getVirtualItems().map((vRow) => {
+              const msg = messages[vRow.index];
+              const preview = bytesToUtf8(msg.payload.slice(0, 160));
+              return (
+                <div
+                  key={vRow.index}
+                  className={`msg-row ${selectedIdx === vRow.index ? "selected" : ""}`}
+                  style={{
+                    position: "absolute",
+                    top: 0,
+                    left: 0,
+                    width: "100%",
+                    transform: `translateY(${vRow.start}px)`,
+                  }}
+                  onClick={() => setSelectedIdx(vRow.index)}
+                >
+                  <span className="mono truncate" style={{ color: "var(--text-muted)" }}>
+                    {formatTimestamp(msg.timestamp)}
+                  </span>
+                  <span className="mono truncate">{formatPosition(msg.position)}</span>
+                  <span className="mono truncate" style={{ color: "var(--accent)" }}>
+                    {msg.key ? bytesToUtf8(msg.key) : "—"}
+                  </span>
+                  <span className="mono truncate">{preview}</span>
+                </div>
+              );
+            })}
+          </div>
+        </div>
+        <PayloadInspector message={selectedIdx !== null ? messages[selectedIdx] ?? null : null} />
+      </div>
+    </div>
+  );
+}
