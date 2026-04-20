@@ -3,6 +3,7 @@ resolver = "2"
 members = [
     "crates/connector-sdk",
     "crates/store",
+    "crates/fixtures",
     "crates/connector-fake",
     "src-tauri",
 ]
