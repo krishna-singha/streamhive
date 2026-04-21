@@ -57,6 +57,10 @@ pub fn run() {
             commands::list_failed_items,
             commands::retry_failed_items,
             commands::get_topology,
+            commands::list_fixtures,
+            commands::capture_fixture,
+            commands::verify_fixture,
+            commands::replay_fixture,
         ])
         .run(tauri::generate_context!())
         .expect("error while running StreamHive");

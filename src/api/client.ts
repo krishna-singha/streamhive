@@ -190,4 +190,35 @@ export const api = {
 
   getTopology: (connectionId: string) =>
     invoke<Topology>("get_topology", { connectionId }),
+
+  listFixtures: () => invoke<import("../types/streamhive").FixtureSummary[]>("list_fixtures"),
+
+  captureFixture: (
+    connectionId: string,
+    source: string,
+    name: string,
+    maxMessages?: number
+  ) =>
+    invoke<import("../types/streamhive").FixtureManifest>("capture_fixture", {
+      connectionId,
+      source,
+      name,
+      maxMessages: maxMessages ?? null,
+    }),
+
+  verifyFixture: (name: string) =>
+    invoke<import("../types/streamhive").FixtureManifest>("verify_fixture", { name }),
+
+  replayFixture: (
+    connectionId: string,
+    target: string,
+    name: string,
+    options: import("../types/streamhive").ReplayOptions
+  ) =>
+    invoke<import("../types/streamhive").ReplayReport>("replay_fixture", {
+      connectionId,
+      target,
+      name,
+      options,
+    }),
 };

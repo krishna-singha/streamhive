@@ -525,3 +525,89 @@ pub async fn get_topology(
         .ok_or_else(|| ConnectorError::unsupported("topology"))?;
     with_timeout(REQUEST_TIMEOUT, tp.topology()).await
 }
+
+#[tauri::command]
+pub fn list_fixtures(state: State<'_, AppState>) -> connector_sdk::Result<Vec<fixtures::FixtureSummary>> {
+    let dir = state.workspace.read().unwrap().fixtures_dir();
+    fixtures::list_fixtures(&dir)
+        .map_err(|e| ConnectorError::new(ConnectorErrorKind::Other, e.to_string()))
+}
+
+#[tauri::command]
+pub async fn capture_fixture(
+    state: State<'_, AppState>,
+    connection_id: String,
+    source: ResourceId,
+    name: String,
+    max_messages: Option<usize>,
+) -> connector_sdk::Result<fixtures::FixtureManifest> {
+    let session = state.get_session(&connection_id)?;
+    let browser = session
+        .connector
+        .as_browser()
+        .ok_or_else(|| ConnectorError::unsupported("browse"))?;
+    let limit = max_messages.unwrap_or(500).min(10_000);
+    let page = with_timeout(
+        REQUEST_TIMEOUT,
+        browser.browse(
+            &source,
+            BrowseQuery {
+                page: PageRequest {
+                    limit,
+                    cursor: None,
+                },
+                start: None,
+                partition: None,
+            },
+        ),
+    )
+    .await?;
+    let dir = state.workspace.read().unwrap().fixtures_dir();
+    let limits = fixtures::CaptureLimits {
+        max_messages: limit,
+        ..Default::default()
+    };
+    fixtures::capture_messages(
+        &dir,
+        &name,
+        &session.metadata_kind(),
+        source.as_str(),
+        &page.items,
+        &limits,
+    )
+    .map_err(|e| ConnectorError::new(ConnectorErrorKind::Other, e.to_string()))
+}
+
+#[tauri::command]
+pub fn verify_fixture(
+    state: State<'_, AppState>,
+    name: String,
+) -> connector_sdk::Result<fixtures::FixtureManifest> {
+    let dir = state.workspace.read().unwrap().fixtures_dir();
+    let (manifest, _) = fixtures::verify_and_load(&dir, &name)
+        .map_err(|e| ConnectorError::new(ConnectorErrorKind::InvalidRequest, e.to_string()))?;
+    Ok(manifest)
+}
+
+#[tauri::command]
+pub async fn replay_fixture(
+    state: State<'_, AppState>,
+    connection_id: String,
+    target: ResourceId,
+    name: String,
+    options: fixtures::ReplayOptions,
+) -> connector_sdk::Result<fixtures::ReplayReport> {
+    let session = state.get_session(&connection_id)?;
+    if session.file.read_only && !options.dry_run {
+        return Err(ConnectorError::read_only("replay_fixture"));
+    }
+    let publisher = session
+        .connector
+        .as_publisher()
+        .ok_or_else(|| ConnectorError::unsupported("publish"))?;
+    let dir = state.workspace.read().unwrap().fixtures_dir();
+    let cancel = tokio_util::sync::CancellationToken::new();
+    fixtures::replay_fixture(&dir, &name, publisher, &target, &options, cancel)
+        .await
+        .map_err(|e| ConnectorError::new(ConnectorErrorKind::Other, e.to_string()))
+}

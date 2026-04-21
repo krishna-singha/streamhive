@@ -16,6 +16,12 @@ pub struct ConnectedSession {
     pub opened_at: Instant,
 }
 
+impl ConnectedSession {
+    pub fn metadata_kind(&self) -> String {
+        self.connector.metadata().kind
+    }
+}
+
 pub struct ActiveTail {
     pub connection_id: String,
     pub cancel: CancellationToken,

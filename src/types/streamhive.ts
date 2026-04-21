@@ -322,3 +322,37 @@ export interface Topology {
   edges: TopologyEdge[];
   metadata: Record<string, unknown>;
 }
+
+export interface FixtureSummary {
+  name: string;
+  status: string;
+  message_count?: number | null;
+  byte_size?: number | null;
+  created_at?: string | null;
+}
+
+export interface FixtureManifest {
+  version: number;
+  fixture: string;
+  sha256: string;
+  message_count: number;
+  byte_size: number;
+  created_at: string;
+}
+
+export interface ReplayOptions {
+  messages_per_sec: number;
+  preserve_timing: boolean;
+  speed_multiplier: number;
+  max_gap_ms: number;
+  stop_on_error: boolean;
+  start_index: number;
+  dry_run: boolean;
+}
+
+export interface ReplayReport {
+  total_records: number;
+  sent: number;
+  failed: number;
+  dry_run: boolean;
+}
