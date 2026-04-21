@@ -1,0 +1,999 @@
+use async_trait::async_trait;
+use connector_sdk::{
+    BrowseCapability, BrowseMode, BrowseQuery, BrowseStart, Browser, CapabilitySet,
+    CompiledTailFilter, ConfigField, ConfigSchema, ConnectionInfo, Connector, ConnectorConfig,
+    ConnectorError, ConnectorErrorKind, ConnectorFactory, ConnectorMetadata, CreateResource,
+    FailedItem, FailedPage, FailureMapping, FailureStore, FailureStoreInfo, FieldKind,
+    FilterCapability, Header, Health, ItemOutcome, ItemResult, Message, MessagePage,
+    MessagePosition, MessageRef, NewMessage, NodeRole, Page, PageRequest, PublishResult,
+    Publisher, Resource, ResourceCreate, ResourceDelete, ResourceDetails, ResourceDiscovery,
+    ResourceId, ResourceKind, ResourcePage, RetryOptions, Secrets, StartPoint, StartPointKind,
+    TailCapability, TailEvent, TailHandle, TailMode, TailOptions, Tailer, Topology, TopologyNode,
+    TopologyKind, TopologyProvider,
+};
+use rdkafka::{
+    admin::{AdminClient, AdminOptions, NewTopic, TopicReplication},
+    client::DefaultClientContext,
+    config::ClientConfig,
+    consumer::{BaseConsumer, Consumer, StreamConsumer},
+    message::{Headers, Message as KafkaMessage, OwnedHeaders},
+    producer::{FutureProducer, FutureRecord},
+    Offset, TopicPartitionList,
+};
+use std::{
+    collections::BTreeMap,
+    sync::Arc,
+    time::{Duration, Instant},
+};
+use tokio::sync::mpsc;
+use tokio_util::sync::CancellationToken;
+
+const OP_TIMEOUT: Duration = Duration::from_secs(10);
+
+pub struct KafkaConnectorFactory;
+
+#[async_trait]
+impl ConnectorFactory for KafkaConnectorFactory {
+    fn kind(&self) -> &'static str {
+        "kafka"
+    }
+
+    fn display_name(&self) -> &'static str {
+        "Apache Kafka"
+    }
+
+    fn config_schema(&self) -> ConfigSchema {
+        ConfigSchema {
+            fields: vec![
+                ConfigField {
+                    key: "bootstrap_servers".into(),
+                    label: "Bootstrap Servers".into(),
+                    kind: FieldKind::StringList,
+                    required: true,
+                    default_value: Some(serde_json::json!(["127.0.0.1:9092"])),
+                    placeholder: Some("kafka-1:9092, kafka-2:9092".into()),
+                    options: vec![],
+                    help: Some("Initial cluster contact points".into()),
+                },
+                ConfigField {
+                    key: "security_protocol".into(),
+                    label: "Security Protocol".into(),
+                    kind: FieldKind::Select,
+                    required: false,
+                    default_value: Some(serde_json::json!("PLAINTEXT")),
+                    placeholder: None,
+                    options: vec![
+                        "PLAINTEXT".into(),
+                        "SSL".into(),
+                        "SASL_PLAINTEXT".into(),
+                        "SASL_SSL".into(),
+                    ],
+                    help: None,
+                },
+                ConfigField {
+                    key: "sasl_mechanism".into(),
+                    label: "SASL Mechanism".into(),
+                    kind: FieldKind::Select,
+                    required: false,
+                    default_value: Some(serde_json::json!("PLAIN")),
+                    placeholder: None,
+                    options: vec!["PLAIN".into(), "SCRAM-SHA-256".into(), "SCRAM-SHA-512".into()],
+                    help: None,
+                },
+                ConfigField {
+                    key: "username".into(),
+                    label: "SASL Username".into(),
+                    kind: FieldKind::Text,
+                    required: false,
+                    default_value: None,
+                    placeholder: None,
+                    options: vec![],
+                    help: None,
+                },
+                ConfigField {
+                    key: "password".into(),
+                    label: "SASL Password".into(),
+                    kind: FieldKind::Secret,
+                    required: false,
+                    default_value: None,
+                    placeholder: None,
+                    options: vec![],
+                    help: None,
+                },
+            ],
+        }
+    }
+
+    async fn connect(
+        &self,
+        config: &ConnectorConfig,
+        secrets: &Secrets,
+    ) -> connector_sdk::Result<Arc<dyn Connector>> {
+        let bootstrap = extract_bootstrap(config)?;
+        let protocol = config
+            .settings
+            .get("security_protocol")
+            .and_then(|v| v.as_str())
+            .unwrap_or("PLAINTEXT")
+            .to_string();
+        let sasl_mech = config
+            .settings
+            .get("sasl_mechanism")
+            .and_then(|v| v.as_str())
+            .unwrap_or("PLAIN")
+            .to_string();
+        let username = config
+            .settings
+            .get("username")
+            .and_then(|v| v.as_str())
+            .map(String::from);
+        let password = secrets.get("password").map(String::from);
+
+        let conn = KafkaConnector::new(
+            bootstrap,
+            protocol,
+            sasl_mech,
+            username,
+            password,
+            config.failure_mappings.clone(),
+        )?;
+        Ok(Arc::new(conn))
+    }
+}
+
+fn extract_bootstrap(config: &ConnectorConfig) -> connector_sdk::Result<String> {
+    if let Some(arr) = config
+        .settings
+        .get("bootstrap_servers")
+        .and_then(|v| v.as_array())
+    {
+        let joined: Vec<&str> = arr.iter().filter_map(|v| v.as_str()).collect();
+        if !joined.is_empty() {
+            return Ok(joined.join(","));
+        }
+    }
+    if let Some(s) = config
+        .settings
+        .get("bootstrap_servers")
+        .and_then(|v| v.as_str())
+    {
+        if !s.trim().is_empty() {
+            return Ok(s.trim().to_string());
+        }
+    }
+    Err(ConnectorError::new(
+        ConnectorErrorKind::InvalidRequest,
+        "At least one bootstrap server is required",
+    ))
+}
+
+pub struct KafkaConnector {
+    bootstrap: String,
+    protocol: String,
+    sasl_mech: String,
+    username: Option<String>,
+    password: Option<String>,
+    failure_mappings: Vec<FailureMapping>,
+    admin: AdminClient<DefaultClientContext>,
+    producer: FutureProducer,
+}
+
+impl KafkaConnector {
+    fn base_config(&self) -> ClientConfig {
+        let mut cfg = ClientConfig::new();
+        cfg.set("bootstrap.servers", &self.bootstrap);
+        cfg.set("security.protocol", &self.protocol);
+        if self.protocol.starts_with("SASL") {
+            cfg.set("sasl.mechanism", &self.sasl_mech);
+            if let Some(ref u) = self.username {
+                cfg.set("sasl.username", u);
+            }
+            if let Some(ref p) = self.password {
+                cfg.set("sasl.password", p);
+            }
+        }
+        cfg
+    }
+
+    pub fn new(
+        bootstrap: String,
+        protocol: String,
+        sasl_mech: String,
+        username: Option<String>,
+        password: Option<String>,
+        failure_mappings: Vec<FailureMapping>,
+    ) -> connector_sdk::Result<Self> {
+        let mut cfg = ClientConfig::new();
+        cfg.set("bootstrap.servers", &bootstrap);
+        cfg.set("security.protocol", &protocol);
+        if protocol.starts_with("SASL") {
+            cfg.set("sasl.mechanism", &sasl_mech);
+            if let Some(ref u) = username {
+                cfg.set("sasl.username", u);
+            }
+            if let Some(ref p) = password {
+                cfg.set("sasl.password", p);
+            }
+        }
+        let admin: AdminClient<DefaultClientContext> = cfg
+            .create()
+            .map_err(|e| ConnectorError::new(ConnectorErrorKind::Connection, e.to_string()))?;
+        let producer: FutureProducer = cfg
+            .create()
+            .map_err(|e| ConnectorError::new(ConnectorErrorKind::Connection, e.to_string()))?;
+
+        Ok(Self {
+            bootstrap,
+            protocol,
+            sasl_mech,
+            username,
+            password,
+            failure_mappings,
+            admin,
+            producer,
+        })
+    }
+
+    fn standalone_consumer(&self) -> connector_sdk::Result<BaseConsumer> {
+        let mut cfg = self.base_config();
+        cfg.set("group.id", format!("streamhive-ro-{}", uuid::Uuid::new_v4()));
+        cfg.set("enable.auto.commit", "false");
+        cfg.set("auto.offset.reset", "earliest");
+        cfg.create()
+            .map_err(|e| ConnectorError::new(ConnectorErrorKind::Connection, e.to_string()))
+    }
+
+    fn standalone_stream_consumer(&self) -> connector_sdk::Result<StreamConsumer> {
+        let mut cfg = self.base_config();
+        cfg.set("group.id", format!("streamhive-tail-{}", uuid::Uuid::new_v4()));
+        cfg.set("enable.auto.commit", "false");
+        cfg.set("auto.offset.reset", "latest");
+        cfg.create()
+            .map_err(|e| ConnectorError::new(ConnectorErrorKind::Connection, e.to_string()))
+    }
+}
+
+#[async_trait]
+impl Connector for KafkaConnector {
+    fn metadata(&self) -> ConnectorMetadata {
+        ConnectorMetadata {
+            kind: "kafka".into(),
+            display_name: "Apache Kafka".into(),
+            version: None,
+        }
+    }
+
+    fn capabilities(&self) -> CapabilitySet {
+        CapabilitySet {
+            resource_discovery: true,
+            resource_create: true,
+            resource_update: false,
+            resource_delete: true,
+            resource_purge: false,
+            publish: true,
+            browse: Some(BrowseCapability {
+                mode: BrowseMode::ReadOnly,
+                max_page_size: 200,
+                seek_offset: true,
+                seek_timestamp: true,
+            }),
+            tail: Some(TailCapability {
+                mode: TailMode::ReadOnly,
+                start_points: vec![
+                    StartPointKind::Latest,
+                    StartPointKind::Earliest,
+                    StartPointKind::Offset,
+                    StartPointKind::Timestamp,
+                ],
+                partitions: true,
+                filters: FilterCapability {
+                    key: true,
+                    headers: true,
+                    payload_text: true,
+                    payload_regex: true,
+                    json_field: false,
+                },
+            }),
+            delivery_control: false,
+            consumer_groups: true,
+            failure_store: !self.failure_mappings.is_empty(),
+            topology: true,
+            jobs: false,
+        }
+    }
+
+    async fn test(&self) -> connector_sdk::Result<ConnectionInfo> {
+        let consumer = self.standalone_consumer()?;
+        let meta = tokio::task::spawn_blocking(move || consumer.fetch_metadata(None, OP_TIMEOUT))
+            .await
+            .map_err(|e| ConnectorError::new(ConnectorErrorKind::Other, e.to_string()))?
+            .map_err(|e| ConnectorError::new(ConnectorErrorKind::Connection, e.to_string()))?;
+
+        Ok(ConnectionInfo {
+            status: "connected".into(),
+            version: None,
+            details: BTreeMap::from([
+                ("brokers".into(), serde_json::json!(meta.brokers().len())),
+                ("topics".into(), serde_json::json!(meta.topics().len())),
+            ]),
+        })
+    }
+
+    async fn disconnect(&self) -> connector_sdk::Result<()> {
+        Ok(())
+    }
+
+    fn as_resource_discovery(&self) -> Option<&dyn ResourceDiscovery> {
+        Some(self)
+    }
+    fn as_resource_create(&self) -> Option<&dyn ResourceCreate> {
+        Some(self)
+    }
+    fn as_resource_delete(&self) -> Option<&dyn ResourceDelete> {
+        Some(self)
+    }
+    fn as_publisher(&self) -> Option<&dyn Publisher> {
+        Some(self)
+    }
+    fn as_browser(&self) -> Option<&dyn Browser> {
+        Some(self)
+    }
+    fn as_tailer(&self) -> Option<&dyn Tailer> {
+        Some(self)
+    }
+    fn as_failure_store(&self) -> Option<&dyn FailureStore> {
+        if self.failure_mappings.is_empty() {
+            None
+        } else {
+            Some(self)
+        }
+    }
+    fn as_topology_provider(&self) -> Option<&dyn TopologyProvider> {
+        Some(self)
+    }
+}
+
+#[async_trait]
+impl ResourceDiscovery for KafkaConnector {
+    async fn list_resources(
+        &self,
+        _parent: Option<&ResourceId>,
+        page: PageRequest,
+    ) -> connector_sdk::Result<ResourcePage> {
+        let consumer = self.standalone_consumer()?;
+        let limit = PageRequest::bounded(page.limit, 200);
+        let offset: usize = page
+            .cursor
+            .as_deref()
+            .and_then(|c| c.parse().ok())
+            .unwrap_or(0);
+
+        let all = tokio::task::spawn_blocking(move || {
+            let meta = consumer
+                .fetch_metadata(None, OP_TIMEOUT)
+                .map_err(|e| ConnectorError::new(ConnectorErrorKind::Broker, e.to_string()))?;
+            let mut items: Vec<Resource> = meta
+                .topics()
+                .iter()
+                .filter(|t| !t.name().starts_with("__"))
+                .map(|t| Resource {
+                    id: ResourceId::new(t.name()),
+                    kind: ResourceKind::Topic,
+                    name: t.name().to_string(),
+                    parent: None,
+                    metadata: BTreeMap::from([(
+                        "partitions".into(),
+                        serde_json::json!(t.partitions().len()),
+                    )]),
+                })
+                .collect();
+            items.sort_by(|a, b| a.name.cmp(&b.name));
+            Ok::<_, ConnectorError>(items)
+        })
+        .await
+        .map_err(|e| ConnectorError::new(ConnectorErrorKind::Other, e.to_string()))??;
+
+        let slice: Vec<Resource> = all.iter().skip(offset).take(limit).cloned().collect();
+        let next_cursor = if offset + slice.len() < all.len() {
+            Some((offset + slice.len()).to_string())
+        } else {
+            None
+        };
+        Ok(Page {
+            items: slice,
+            next_cursor,
+        })
+    }
+
+    async fn describe(&self, id: &ResourceId) -> connector_sdk::Result<ResourceDetails> {
+        let consumer = self.standalone_consumer()?;
+        let topic_name = id.as_str().to_string();
+        tokio::task::spawn_blocking(move || {
+            let meta = consumer
+                .fetch_metadata(Some(&topic_name), OP_TIMEOUT)
+                .map_err(|e| ConnectorError::new(ConnectorErrorKind::Broker, e.to_string()))?;
+            let topic = meta
+                .topics()
+                .first()
+                .ok_or_else(|| ConnectorError::new(ConnectorErrorKind::NotFound, "Topic not found"))?;
+            let children: Vec<Resource> = topic
+                .partitions()
+                .iter()
+                .map(|p| {
+                    let (low, high) = consumer
+                        .fetch_watermarks(&topic_name, p.id(), OP_TIMEOUT)
+                        .unwrap_or((0, 0));
+                    Resource {
+                        id: ResourceId::new(format!("{topic_name}:{}", p.id())),
+                        kind: ResourceKind::Partition,
+                        name: format!("partition-{}", p.id()),
+                        parent: Some(ResourceId::new(&topic_name)),
+                        metadata: BTreeMap::from([
+                            ("leader".into(), serde_json::json!(p.leader())),
+                            ("replicas".into(), serde_json::json!(p.replicas())),
+                            ("isr".into(), serde_json::json!(p.isr())),
+                            ("earliest_offset".into(), serde_json::json!(low)),
+                            ("latest_offset".into(), serde_json::json!(high)),
+                        ]),
+                    }
+                })
+                .collect();
+            Ok(ResourceDetails {
+                resource: Resource {
+                    id: ResourceId::new(&topic_name),
+                    kind: ResourceKind::Topic,
+                    name: topic_name.clone(),
+                    parent: None,
+                    metadata: BTreeMap::from([(
+                        "partitions".into(),
+                        serde_json::json!(children.len()),
+                    )]),
+                },
+                attributes: BTreeMap::new(),
+                children,
+            })
+        })
+        .await
+        .map_err(|e| ConnectorError::new(ConnectorErrorKind::Other, e.to_string()))?
+    }
+}
+
+#[async_trait]
+impl ResourceCreate for KafkaConnector {
+    async fn create(&self, request: CreateResource) -> connector_sdk::Result<Resource> {
+        let partitions = request
+            .options
+            .get("partitions")
+            .and_then(|v| v.as_i64())
+            .unwrap_or(1) as i32;
+        let replication = request
+            .options
+            .get("replication_factor")
+            .and_then(|v| v.as_i64())
+            .unwrap_or(1) as i32;
+        let topic = NewTopic::new(
+            &request.name,
+            partitions,
+            TopicReplication::Fixed(replication),
+        );
+        let res = self
+            .admin
+            .create_topics(&[topic], &AdminOptions::new().request_timeout(Some(OP_TIMEOUT)))
+            .await
+            .map_err(|e| ConnectorError::new(ConnectorErrorKind::Broker, e.to_string()))?;
+        for r in res {
+            if let Err((_, code)) = r {
+                return Err(ConnectorError::new(
+                    ConnectorErrorKind::Broker,
+                    format!("Failed to create topic: {code}"),
+                ));
+            }
+        }
+        Ok(Resource {
+            id: ResourceId::new(&request.name),
+            kind: ResourceKind::Topic,
+            name: request.name,
+            parent: None,
+            metadata: BTreeMap::from([("partitions".into(), serde_json::json!(partitions))]),
+        })
+    }
+}
+
+#[async_trait]
+impl ResourceDelete for KafkaConnector {
+    async fn delete(&self, id: &ResourceId) -> connector_sdk::Result<()> {
+        let res = self
+            .admin
+            .delete_topics(
+                &[id.as_str()],
+                &AdminOptions::new().request_timeout(Some(OP_TIMEOUT)),
+            )
+            .await
+            .map_err(|e| ConnectorError::new(ConnectorErrorKind::Broker, e.to_string()))?;
+        for r in res {
+            if let Err((_, code)) = r {
+                return Err(ConnectorError::new(
+                    ConnectorErrorKind::Broker,
+                    format!("Failed to delete topic: {code}"),
+                ));
+            }
+        }
+        Ok(())
+    }
+}
+
+#[async_trait]
+impl Publisher for KafkaConnector {
+    async fn publish(
+        &self,
+        target: &ResourceId,
+        message: NewMessage,
+    ) -> connector_sdk::Result<PublishResult> {
+        let mut headers = OwnedHeaders::new();
+        for h in &message.headers {
+            headers = headers.insert(rdkafka::message::Header {
+                key: &h.key,
+                value: Some(h.value.as_slice()),
+            });
+        }
+        let mut record = FutureRecord::to(target.as_str())
+            .payload(&message.payload)
+            .headers(headers);
+        if let Some(ref k) = message.key {
+            record = record.key(k);
+        }
+
+        let (partition, offset) = self
+            .producer
+            .send(record, OP_TIMEOUT)
+            .await
+            .map_err(|(e, _)| ConnectorError::new(ConnectorErrorKind::Broker, e.to_string()))?;
+
+        let pos = MessagePosition::Kafka { partition, offset };
+        Ok(PublishResult {
+            id: Some(format!("{partition}:{offset}")),
+            position: Some(pos),
+            metadata: BTreeMap::new(),
+        })
+    }
+}
+
+#[async_trait]
+impl Browser for KafkaConnector {
+    fn browse_mode(&self) -> BrowseMode {
+        BrowseMode::ReadOnly
+    }
+
+    async fn browse(
+        &self,
+        source: &ResourceId,
+        query: BrowseQuery,
+    ) -> connector_sdk::Result<MessagePage> {
+        let consumer = self.standalone_consumer()?;
+        let topic_name = source.as_str().to_string();
+        let limit = PageRequest::bounded(query.page.limit, 200);
+        let cursor_offsets: BTreeMap<i32, i64> = query
+            .page
+            .cursor
+            .as_deref()
+            .and_then(|s| serde_json::from_str(s).ok())
+            .unwrap_or_default();
+
+        tokio::task::spawn_blocking(move || {
+            let meta = consumer
+                .fetch_metadata(Some(&topic_name), OP_TIMEOUT)
+                .map_err(|e| ConnectorError::new(ConnectorErrorKind::Broker, e.to_string()))?;
+            let topic = meta
+                .topics()
+                .first()
+                .ok_or_else(|| ConnectorError::new(ConnectorErrorKind::NotFound, "Topic not found"))?;
+
+            let mut tpl = TopicPartitionList::new();
+            let mut high_marks = BTreeMap::new();
+
+            for p in topic.partitions() {
+                if let Some(req_p) = query.partition {
+                    if p.id() != req_p {
+                        continue;
+                    }
+                }
+                let (low, high) = consumer
+                    .fetch_watermarks(&topic_name, p.id(), OP_TIMEOUT)
+                    .unwrap_or((0, 0));
+                high_marks.insert(p.id(), high);
+
+                let start_off = if let Some(&c_off) = cursor_offsets.get(&p.id()) {
+                    c_off
+                } else {
+                    match &query.start {
+                        Some(BrowseStart::Latest) => (high - (limit as i64)).max(low),
+                        Some(BrowseStart::Offset { offset, .. }) => (*offset).max(low),
+                        Some(BrowseStart::Timestamp { timestamp_ms }) => {
+                            let mut ts_tpl = TopicPartitionList::new();
+                            let _ = ts_tpl.add_partition_offset(
+                                &topic_name,
+                                p.id(),
+                                Offset::Offset(*timestamp_ms),
+                            );
+                            consumer
+                                .offsets_for_times(ts_tpl, OP_TIMEOUT)
+                                .ok()
+                                .and_then(|res| {
+                                    res.elements().into_iter().next().and_then(|e| match e.offset() {
+                                        Offset::Offset(o) => Some(o),
+                                        _ => None,
+                                    })
+                                })
+                                .unwrap_or(high)
+                        }
+                        _ => low,
+                    }
+                };
+                if start_off < high {
+                    let _ = tpl.add_partition_offset(&topic_name, p.id(), Offset::Offset(start_off));
+                }
+            }
+
+            if tpl.count() == 0 {
+                return Ok(Page::empty());
+            }
+
+            consumer
+                .assign(&tpl)
+                .map_err(|e| ConnectorError::new(ConnectorErrorKind::Broker, e.to_string()))?;
+
+            let mut items = Vec::with_capacity(limit);
+            let mut next_offsets = cursor_offsets;
+            let deadline = Instant::now() + Duration::from_secs(3);
+
+            while items.len() < limit && Instant::now() < deadline {
+                match consumer.poll(Duration::from_millis(120)) {
+                    Some(Ok(borrowed)) => {
+                        let msg = borrowed_to_message(&borrowed);
+                        let part = borrowed.partition();
+                        let off = borrowed.offset();
+                        next_offsets.insert(part, off + 1);
+                        items.push(msg);
+                    }
+                    Some(Err(e)) => {
+                        return Err(ConnectorError::new(ConnectorErrorKind::Broker, e.to_string()));
+                    }
+                    None => {
+                        // Check if all assigned partitions reached high watermark
+                        let done = next_offsets.iter().all(|(p, next_o)| {
+                            high_marks.get(p).map(|h| *next_o >= *h).unwrap_or(true)
+                        });
+                        if done && !items.is_empty() {
+                            break;
+                        }
+                    }
+                }
+            }
+
+            let has_more = next_offsets
+                .iter()
+                .any(|(p, next_o)| high_marks.get(p).map(|h| *next_o < *h).unwrap_or(false));
+            let next_cursor = if has_more {
+                serde_json::to_string(&next_offsets).ok()
+            } else {
+                None
+            };
+
+            Ok(Page { items, next_cursor })
+        })
+        .await
+        .map_err(|e| ConnectorError::new(ConnectorErrorKind::Other, e.to_string()))?
+    }
+}
+
+#[async_trait]
+impl Tailer for KafkaConnector {
+    fn tail_mode(&self) -> TailMode {
+        TailMode::ReadOnly
+    }
+
+    fn supported_start_points(&self) -> Vec<StartPointKind> {
+        vec![
+            StartPointKind::Latest,
+            StartPointKind::Earliest,
+            StartPointKind::Offset,
+            StartPointKind::Timestamp,
+        ]
+    }
+
+    async fn start(
+        &self,
+        source: &ResourceId,
+        options: TailOptions,
+    ) -> connector_sdk::Result<TailHandle> {
+        let compiled = CompiledTailFilter::compile(options.filter)?;
+        let consumer = self.standalone_stream_consumer()?;
+        let topic_name = source.as_str().to_string();
+
+        let meta_consumer = self.standalone_consumer()?;
+        let tname_clone = topic_name.clone();
+        let start_clone = options.start.clone();
+        let part_filter = options.partition;
+
+        let tpl = tokio::task::spawn_blocking(move || {
+            let meta = meta_consumer
+                .fetch_metadata(Some(&tname_clone), OP_TIMEOUT)
+                .map_err(|e| ConnectorError::new(ConnectorErrorKind::Broker, e.to_string()))?;
+            let topic = meta
+                .topics()
+                .first()
+                .ok_or_else(|| ConnectorError::new(ConnectorErrorKind::NotFound, "Topic not found"))?;
+            let mut tpl = TopicPartitionList::new();
+            for p in topic.partitions() {
+                if let Some(req_p) = part_filter {
+                    if p.id() != req_p {
+                        continue;
+                    }
+                }
+                let offset = match &start_clone {
+                    StartPoint::Earliest => Offset::Beginning,
+                    StartPoint::Latest => Offset::End,
+                    StartPoint::Offset { value } => {
+                        Offset::Offset(value.parse::<i64>().unwrap_or(0))
+                    }
+                    StartPoint::Timestamp { timestamp_ms } => {
+                        let mut ts_tpl = TopicPartitionList::new();
+                        let _ = ts_tpl.add_partition_offset(
+                            &tname_clone,
+                            p.id(),
+                            Offset::Offset(*timestamp_ms),
+                        );
+                        meta_consumer
+                            .offsets_for_times(ts_tpl, OP_TIMEOUT)
+                            .ok()
+                            .and_then(|res| res.elements().into_iter().next().map(|e| e.offset()))
+                            .unwrap_or(Offset::End)
+                    }
+                    _ => Offset::End,
+                };
+                let _ = tpl.add_partition_offset(&tname_clone, p.id(), offset);
+            }
+            Ok::<_, ConnectorError>(tpl)
+        })
+        .await
+        .map_err(|e| ConnectorError::new(ConnectorErrorKind::Other, e.to_string()))??;
+
+        consumer
+            .assign(&tpl)
+            .map_err(|e| ConnectorError::new(ConnectorErrorKind::Broker, e.to_string()))?;
+
+        let (tx, rx) = mpsc::channel(256);
+        let cancel = CancellationToken::new();
+        let cancel_clone = cancel.clone();
+
+        tokio::spawn(async move {
+            let mut batch = Vec::new();
+            let mut interval = tokio::time::interval(Duration::from_millis(100));
+            loop {
+                tokio::select! {
+                    _ = cancel_clone.cancelled() => {
+                        let _ = tx.send(TailEvent::Ended { reason: "Cancelled".into() }).await;
+                        break;
+                    }
+                    _ = interval.tick() => {
+                        if !batch.is_empty() {
+                            let msgs = std::mem::take(&mut batch);
+                            if tx.send(TailEvent::Messages { messages: msgs, dropped: 0 }).await.is_err() {
+                                break;
+                            }
+                        }
+                    }
+                    res = consumer.recv() => {
+                        match res {
+                            Ok(borrowed) => {
+                                let msg = borrowed_to_message(&borrowed);
+                                if compiled.matches(&msg) {
+                                    batch.push(msg);
+                                    if batch.len() >= 100 {
+                                        let msgs = std::mem::take(&mut batch);
+                                        if tx.send(TailEvent::Messages { messages: msgs, dropped: 0 }).await.is_err() {
+                                            break;
+                                        }
+                                    }
+                                }
+                            }
+                            Err(e) => {
+                                let _ = tx.send(TailEvent::Warning { message: e.to_string() }).await;
+                            }
+                        }
+                    }
+                }
+            }
+        });
+
+        Ok(TailHandle { rx, cancel })
+    }
+}
+
+#[async_trait]
+impl FailureStore for KafkaConnector {
+    async fn list_failure_stores(&self) -> connector_sdk::Result<Vec<FailureStoreInfo>> {
+        Ok(self
+            .failure_mappings
+            .iter()
+            .map(|m| FailureStoreInfo {
+                id: ResourceId::new(&m.source),
+                name: m.source.clone(),
+                target_resource: Some(ResourceId::new(&m.target)),
+                native: false,
+                count: None,
+            })
+            .collect())
+    }
+
+    async fn list_failed(
+        &self,
+        store: &ResourceId,
+        page: PageRequest,
+    ) -> connector_sdk::Result<FailedPage> {
+        let msg_page = self
+            .browse(
+                store,
+                BrowseQuery {
+                    page,
+                    start: Some(BrowseStart::Earliest),
+                    partition: None,
+                },
+            )
+            .await?;
+        let items = msg_page
+            .items
+            .into_iter()
+            .map(|m| {
+                let id = m.id.clone().unwrap_or_default();
+                let pos = m.position.clone();
+                FailedItem {
+                    reference: MessageRef {
+                        id,
+                        position: pos,
+                        receipt: None,
+                    },
+                    message: m,
+                    reason: None,
+                    error_detail: None,
+                    attempts: None,
+                    original_resource: self
+                        .failure_mappings
+                        .iter()
+                        .find(|fm| fm.source == store.as_str())
+                        .map(|fm| ResourceId::new(&fm.target)),
+                    metadata: BTreeMap::new(),
+                }
+            })
+            .collect();
+        Ok(Page {
+            items,
+            next_cursor: msg_page.next_cursor,
+        })
+    }
+
+    async fn retry(
+        &self,
+        store: &ResourceId,
+        items: &[MessageRef],
+        options: RetryOptions,
+    ) -> connector_sdk::Result<Vec<ItemResult>> {
+        let target = options
+            .target_override
+            .or_else(|| {
+                self.failure_mappings
+                    .iter()
+                    .find(|fm| fm.source == store.as_str())
+                    .map(|fm| ResourceId::new(&fm.target))
+            })
+            .ok_or_else(|| {
+                ConnectorError::new(
+                    ConnectorErrorKind::InvalidRequest,
+                    "No target topic mapped for this DLQ",
+                )
+            })?;
+
+        let page = self.list_failed(store, PageRequest { limit: 200, cursor: None }).await?;
+        let delay = if options.rate_per_sec > 0 {
+            Duration::from_secs_f64(1.0 / options.rate_per_sec as f64)
+        } else {
+            Duration::from_millis(100)
+        };
+        let mut results = Vec::with_capacity(items.len());
+
+        for item_ref in items {
+            if let Some(found) = page.items.iter().find(|f| f.reference.id == item_ref.id) {
+                let res = self
+                    .publish(
+                        &target,
+                        NewMessage {
+                            key: found.message.key.clone(),
+                            headers: found.message.headers.clone(),
+                            payload: found.message.payload.clone(),
+                            attributes: BTreeMap::new(),
+                        },
+                    )
+                    .await;
+                match res {
+                    Ok(_) => results.push(ItemResult {
+                        reference: item_ref.clone(),
+                        outcome: ItemOutcome::Ok,
+                    }),
+                    Err(e) => results.push(ItemResult {
+                        reference: item_ref.clone(),
+                        outcome: ItemOutcome::Failed { error: e.message },
+                    }),
+                }
+            } else {
+                results.push(ItemResult {
+                    reference: item_ref.clone(),
+                    outcome: ItemOutcome::Unknown {
+                        reason: "Record not found in first 200 DLQ items".into(),
+                    },
+                });
+            }
+            tokio::time::sleep(delay).await;
+        }
+        Ok(results)
+    }
+}
+
+#[async_trait]
+impl TopologyProvider for KafkaConnector {
+    async fn topology(&self) -> connector_sdk::Result<Topology> {
+        let consumer = self.standalone_consumer()?;
+        tokio::task::spawn_blocking(move || {
+            let meta = consumer
+                .fetch_metadata(None, OP_TIMEOUT)
+                .map_err(|e| ConnectorError::new(ConnectorErrorKind::Broker, e.to_string()))?;
+            let nodes = meta
+                .brokers()
+                .iter()
+                .map(|b| TopologyNode {
+                    id: format!("broker-{}", b.id()),
+                    name: Some(format!("Broker {}", b.id())),
+                    endpoint: Some(format!("{}:{}", b.host(), b.port())),
+                    role: Some(NodeRole::Broker),
+                    health: Health::Healthy,
+                    version: None,
+                    metadata: BTreeMap::new(),
+                })
+                .collect();
+            Ok(Topology {
+                kind: TopologyKind::Cluster,
+                id: None,
+                name: Some("Kafka Cluster".into()),
+                nodes,
+                edges: vec![],
+                metadata: BTreeMap::new(),
+            })
+        })
+        .await
+        .map_err(|e| ConnectorError::new(ConnectorErrorKind::Other, e.to_string()))?
+    }
+}
+
+fn borrowed_to_message<M: KafkaMessage>(m: &M) -> Message {
+    let headers = m
+        .headers()
+        .map(|hdrs| {
+            hdrs.iter()
+                .map(|h| Header {
+                    key: h.key.to_string(),
+                    value: h.value.map(|v| v.to_vec()).unwrap_or_default(),
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    let partition = m.partition();
+    let offset = m.offset();
+    Message {
+        id: Some(format!("{partition}:{offset}")),
+        key: m.key().map(|k| k.to_vec()),
+        headers,
+        payload: m.payload().map(|p| p.to_vec()).unwrap_or_default(),
+        timestamp: m.timestamp().to_millis(),
+        position: Some(MessagePosition::Kafka { partition, offset }),
+        metadata: BTreeMap::new(),
+    }
+}

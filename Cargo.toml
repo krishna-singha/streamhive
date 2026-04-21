@@ -5,6 +5,7 @@ members = [
     "crates/store",
     "crates/fixtures",
     "crates/connector-fake",
+    "crates/connector-kafka",
     "src-tauri",
 ]
 
