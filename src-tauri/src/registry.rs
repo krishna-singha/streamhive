@@ -1,4 +1,5 @@
 use connector_fake::FakeConnectorFactory;
+use connector_kafka::KafkaConnectorFactory;
 use connector_sdk::{ConfigSchema, ConnectorFactory};
 use serde::Serialize;
 use std::{collections::BTreeMap, sync::Arc};
@@ -16,10 +17,12 @@ pub struct ConnectorRegistry {
 
 impl ConnectorRegistry {
     pub fn new() -> Self {
-        let mut factories: BTreeMap<String, Arc<dyn ConnectorFactory>> = BTreeMap::new();
-        let fake = Arc::new(FakeConnectorFactory);
-        factories.insert(fake.kind().to_string(), fake);
-        Self { factories }
+        let mut reg = Self {
+            factories: BTreeMap::new(),
+        };
+        reg.register(Arc::new(FakeConnectorFactory));
+        reg.register(Arc::new(KafkaConnectorFactory));
+        reg
     }
 
     pub fn register(&mut self, factory: Arc<dyn ConnectorFactory>) {
