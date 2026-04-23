@@ -11,6 +11,9 @@ members = [
     "crates/connector-redis-streams",
     "crates/connector-bullmq",
     "crates/connector-sidekiq",
+    "crates/connector-nats",
+    "crates/connector-sqs",
+    "crates/connector-pubsub",
     "src-tauri",
 ]
 

@@ -1,0 +1,16 @@
+[package]
+name = "connector-nats"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+async-nats = "0.38"
+async-trait.workspace = true
+bytes.workspace = true
+connector-sdk = { path = "../connector-sdk" }
+futures.workspace = true
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
+serde_json.workspace = true
+tokio.workspace = true
+tokio-util.workspace = true

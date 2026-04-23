@@ -1,0 +1,723 @@
+use async_nats::jetstream::{
+    self,
+    consumer::{pull, DeliverPolicy},
+    stream::Config as StreamConfig,
+};
+use async_trait::async_trait;
+use connector_sdk::{
+    BrowseCapability, BrowseMode, BrowseQuery, BrowseStart, Browser, CapabilitySet,
+    CompiledTailFilter, ConfigField, ConfigSchema, ConnectionInfo, Connector, ConnectorConfig,
+    ConnectorError, ConnectorErrorKind, ConnectorFactory, ConnectorMetadata, CreateResource,
+    FailedItem, FailedPage, FailureMapping, FailureStore, FailureStoreInfo, FieldKind,
+    FilterCapability, Header, Health, ItemOutcome, ItemResult, Message, MessagePage,
+    MessagePosition, MessageRef, NewMessage, NodeRole, Page, PageRequest, PublishResult,
+    Publisher, Resource, ResourceCreate, ResourceDelete, ResourceDetails, ResourceDiscovery,
+    ResourceId, ResourceKind, ResourcePage, ResourcePurge, RetryOptions, Secrets, StartPoint,
+    StartPointKind, TailCapability, TailEvent, TailHandle, TailMode, TailOptions, Tailer,
+    Topology, TopologyKind, TopologyNode, TopologyProvider,
+};
+use futures::StreamExt;
+use std::{collections::BTreeMap, sync::Arc, time::Duration};
+use tokio::sync::mpsc;
+use tokio_util::sync::CancellationToken;
+
+pub struct NatsConnectorFactory;
+
+#[async_trait]
+impl ConnectorFactory for NatsConnectorFactory {
+    fn kind(&self) -> &'static str {
+        "nats"
+    }
+
+    fn display_name(&self) -> &'static str {
+        "NATS (Core & JetStream)"
+    }
+
+    fn config_schema(&self) -> ConfigSchema {
+        ConfigSchema {
+            fields: vec![
+                ConfigField {
+                    key: "urls".into(),
+                    label: "NATS Server URLs".into(),
+                    kind: FieldKind::StringList,
+                    required: true,
+                    default_value: Some(serde_json::json!(["nats://127.0.0.1:4222"])),
+                    placeholder: Some("nats://127.0.0.1:4222".into()),
+                    options: vec![],
+                    help: None,
+                },
+                ConfigField {
+                    key: "monitoring_url".into(),
+                    label: "Monitoring URL (optional)".into(),
+                    kind: FieldKind::Text,
+                    required: false,
+                    default_value: Some(serde_json::json!("http://127.0.0.1:8222")),
+                    placeholder: Some("http://127.0.0.1:8222".into()),
+                    options: vec![],
+                    help: Some("Optional /varz /jsz monitoring endpoint".into()),
+                },
+                ConfigField {
+                    key: "token".into(),
+                    label: "Auth Token (optional)".into(),
+                    kind: FieldKind::Secret,
+                    required: false,
+                    default_value: None,
+                    placeholder: None,
+                    options: vec![],
+                    help: None,
+                },
+            ],
+        }
+    }
+
+    async fn connect(
+        &self,
+        config: &ConnectorConfig,
+        secrets: &Secrets,
+    ) -> connector_sdk::Result<Arc<dyn Connector>> {
+        let urls: Vec<String> = config
+            .settings
+            .get("urls")
+            .and_then(|v| v.as_array())
+            .map(|a| {
+                a.iter()
+                    .filter_map(|v| v.as_str().map(String::from))
+                    .collect()
+            })
+            .unwrap_or_else(|| vec!["nats://127.0.0.1:4222".into()]);
+        let monitoring_url = config
+            .settings
+            .get("monitoring_url")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(String::from);
+
+        let mut opts = async_nats::ConnectOptions::new();
+        if let Some(tok) = secrets.get("token").filter(|s| !s.is_empty()) {
+            opts = opts.token(tok.to_string());
+        }
+        let client = opts
+            .connect(urls.clone())
+            .await
+            .map_err(|e| ConnectorError::new(ConnectorErrorKind::Connection, e.to_string()))?;
+        let js = jetstream::new(client.clone());
+
+        Ok(Arc::new(NatsConnector {
+            urls,
+            monitoring_url,
+            client,
+            js,
+            failure_mappings: config.failure_mappings.clone(),
+        }))
+    }
+}
+
+pub struct NatsConnector {
+    urls: Vec<String>,
+    monitoring_url: Option<String>,
+    client: async_nats::Client,
+    js: jetstream::Context,
+    failure_mappings: Vec<FailureMapping>,
+}
+
+#[async_trait]
+impl Connector for NatsConnector {
+    fn metadata(&self) -> ConnectorMetadata {
+        ConnectorMetadata {
+            kind: "nats".into(),
+            display_name: "NATS (Core & JetStream)".into(),
+            version: None,
+        }
+    }
+
+    fn capabilities(&self) -> CapabilitySet {
+        CapabilitySet {
+            resource_discovery: true,
+            resource_create: true,
+            resource_update: false,
+            resource_delete: true,
+            resource_purge: true,
+            publish: true,
+            browse: Some(BrowseCapability {
+                mode: BrowseMode::ReadOnly,
+                max_page_size: 200,
+                seek_offset: true,
+                seek_timestamp: false,
+            }),
+            tail: Some(TailCapability {
+                mode: TailMode::TemporaryResource,
+                start_points: vec![
+                    StartPointKind::Latest,
+                    StartPointKind::Earliest,
+                    StartPointKind::Sequence,
+                ],
+                partitions: false,
+                filters: FilterCapability {
+                    key: false,
+                    headers: true,
+                    payload_text: true,
+                    payload_regex: true,
+                    json_field: false,
+                },
+            }),
+            delivery_control: false,
+            consumer_groups: false,
+            failure_store: !self.failure_mappings.is_empty(),
+            topology: true,
+            jobs: false,
+        }
+    }
+
+    async fn test(&self) -> connector_sdk::Result<ConnectionInfo> {
+        self.client
+            .flush()
+            .await
+            .map_err(|e| ConnectorError::new(ConnectorErrorKind::Connection, e.to_string()))?;
+        Ok(ConnectionInfo {
+            status: "connected".into(),
+            version: None,
+            details: BTreeMap::from([("servers".into(), serde_json::json!(self.urls))]),
+        })
+    }
+
+    async fn disconnect(&self) -> connector_sdk::Result<()> {
+        let _ = self.client.flush().await;
+        Ok(())
+    }
+
+    fn as_resource_discovery(&self) -> Option<&dyn ResourceDiscovery> {
+        Some(self)
+    }
+    fn as_resource_create(&self) -> Option<&dyn ResourceCreate> {
+        Some(self)
+    }
+    fn as_resource_delete(&self) -> Option<&dyn ResourceDelete> {
+        Some(self)
+    }
+    fn as_resource_purge(&self) -> Option<&dyn ResourcePurge> {
+        Some(self)
+    }
+    fn as_publisher(&self) -> Option<&dyn Publisher> {
+        Some(self)
+    }
+    fn as_browser(&self) -> Option<&dyn Browser> {
+        Some(self)
+    }
+    fn as_tailer(&self) -> Option<&dyn Tailer> {
+        Some(self)
+    }
+    fn as_failure_store(&self) -> Option<&dyn FailureStore> {
+        if self.failure_mappings.is_empty() {
+            None
+        } else {
+            Some(self)
+        }
+    }
+    fn as_topology_provider(&self) -> Option<&dyn TopologyProvider> {
+        Some(self)
+    }
+}
+
+#[async_trait]
+impl ResourceDiscovery for NatsConnector {
+    async fn list_resources(
+        &self,
+        _parent: Option<&ResourceId>,
+        page: PageRequest,
+    ) -> connector_sdk::Result<ResourcePage> {
+        let mut streams_iter = self.js.streams();
+        let mut all = Vec::new();
+        while let Some(Ok(info)) = streams_iter.next().await {
+            all.push(Resource {
+                id: ResourceId::new(format!("stream:{}", info.config.name)),
+                kind: ResourceKind::Stream,
+                name: info.config.name.clone(),
+                parent: None,
+                metadata: BTreeMap::from([
+                    ("subjects".into(), serde_json::json!(info.config.subjects)),
+                    ("messages".into(), serde_json::json!(info.state.messages)),
+                ]),
+            });
+        }
+        let limit = PageRequest::bounded(page.limit, 200);
+        let offset: usize = page.cursor.as_deref().and_then(|c| c.parse().ok()).unwrap_or(0);
+        let items: Vec<Resource> = all.iter().skip(offset).take(limit).cloned().collect();
+        Ok(Page {
+            items,
+            next_cursor: None,
+        })
+    }
+
+    async fn describe(&self, id: &ResourceId) -> connector_sdk::Result<ResourceDetails> {
+        let name = id.as_str().strip_prefix("stream:").unwrap_or(id.as_str());
+        let mut stream = self
+            .js
+            .get_stream(name)
+            .await
+            .map_err(|e| ConnectorError::new(ConnectorErrorKind::NotFound, e.to_string()))?;
+        let info = stream
+            .info()
+            .await
+            .map_err(|e| ConnectorError::new(ConnectorErrorKind::Broker, e.to_string()))?;
+        Ok(ResourceDetails {
+            resource: Resource {
+                id: id.clone(),
+                kind: ResourceKind::Stream,
+                name: name.to_string(),
+                parent: None,
+                metadata: BTreeMap::new(),
+            },
+            attributes: BTreeMap::from([
+                ("messages".into(), serde_json::json!(info.state.messages)),
+                ("bytes".into(), serde_json::json!(info.state.bytes)),
+                ("subjects".into(), serde_json::json!(info.config.subjects)),
+            ]),
+            children: vec![],
+        })
+    }
+}
+
+#[async_trait]
+impl ResourceCreate for NatsConnector {
+    async fn create(&self, request: CreateResource) -> connector_sdk::Result<Resource> {
+        let subjects = request
+            .options
+            .get("subjects")
+            .and_then(|v| v.as_array())
+            .map(|a| {
+                a.iter()
+                    .filter_map(|v| v.as_str().map(String::from))
+                    .collect()
+            })
+            .unwrap_or_else(|| vec![format!("{}.*", request.name)]);
+
+        self.js
+            .create_stream(StreamConfig {
+                name: request.name.clone(),
+                subjects,
+                ..Default::default()
+            })
+            .await
+            .map_err(|e| ConnectorError::new(ConnectorErrorKind::Broker, e.to_string()))?;
+
+        Ok(Resource {
+            id: ResourceId::new(format!("stream:{}", request.name)),
+            kind: ResourceKind::Stream,
+            name: request.name,
+            parent: None,
+            metadata: BTreeMap::new(),
+        })
+    }
+}
+
+#[async_trait]
+impl ResourceDelete for NatsConnector {
+    async fn delete(&self, id: &ResourceId) -> connector_sdk::Result<()> {
+        let name = id.as_str().strip_prefix("stream:").unwrap_or(id.as_str());
+        self.js
+            .delete_stream(name)
+            .await
+            .map_err(|e| ConnectorError::new(ConnectorErrorKind::Broker, e.to_string()))?;
+        Ok(())
+    }
+}
+
+#[async_trait]
+impl ResourcePurge for NatsConnector {
+    async fn purge(&self, id: &ResourceId) -> connector_sdk::Result<()> {
+        let name = id.as_str().strip_prefix("stream:").unwrap_or(id.as_str());
+        let stream = self
+            .js
+            .get_stream(name)
+            .await
+            .map_err(|e| ConnectorError::new(ConnectorErrorKind::NotFound, e.to_string()))?;
+        stream
+            .purge()
+            .await
+            .map_err(|e| ConnectorError::new(ConnectorErrorKind::Broker, e.to_string()))?;
+        Ok(())
+    }
+}
+
+#[async_trait]
+impl Publisher for NatsConnector {
+    async fn publish(
+        &self,
+        target: &ResourceId,
+        message: NewMessage,
+    ) -> connector_sdk::Result<PublishResult> {
+        let subject = if let Some(stream_name) = target.as_str().strip_prefix("stream:") {
+            if let Some(k) = message.key.as_deref() {
+                String::from_utf8_lossy(k).to_string()
+            } else {
+                format!("{stream_name}.default")
+            }
+        } else {
+            target.as_str().to_string()
+        };
+
+        let mut hdrs = async_nats::HeaderMap::new();
+        for h in &message.headers {
+            hdrs.insert(
+                h.key.as_str(),
+                String::from_utf8_lossy(&h.value).as_ref(),
+            );
+        }
+
+        let ack = self
+            .js
+            .publish_with_headers(subject.clone(), hdrs, bytes::Bytes::from(message.payload))
+            .await
+            .map_err(|e| ConnectorError::new(ConnectorErrorKind::Broker, e.to_string()))?;
+        let res = ack
+            .await
+            .map_err(|e| ConnectorError::new(ConnectorErrorKind::Broker, e.to_string()))?;
+
+        Ok(PublishResult {
+            id: Some(res.sequence.to_string()),
+            position: Some(MessagePosition::JetStream {
+                sequence: res.sequence,
+            }),
+            metadata: BTreeMap::new(),
+        })
+    }
+}
+
+#[async_trait]
+impl Browser for NatsConnector {
+    fn browse_mode(&self) -> BrowseMode {
+        BrowseMode::ReadOnly
+    }
+
+    async fn browse(
+        &self,
+        source: &ResourceId,
+        query: BrowseQuery,
+    ) -> connector_sdk::Result<MessagePage> {
+        let name = source.as_str().strip_prefix("stream:").unwrap_or(source.as_str());
+        let mut stream = self
+            .js
+            .get_stream(name)
+            .await
+            .map_err(|e| ConnectorError::new(ConnectorErrorKind::NotFound, e.to_string()))?;
+        let info = stream
+            .info()
+            .await
+            .map_err(|e| ConnectorError::new(ConnectorErrorKind::Broker, e.to_string()))?;
+
+        let limit = PageRequest::bounded(query.page.limit, 200);
+        let first_seq = info.state.first_sequence;
+        let last_seq = info.state.last_sequence;
+        if last_seq == 0 {
+            return Ok(Page::empty());
+        }
+
+        let start_seq = match (&query.page.cursor, &query.start) {
+            (Some(c), _) => c.parse::<u64>().unwrap_or(first_seq),
+            (None, Some(BrowseStart::Latest)) => last_seq.saturating_sub(limit as u64).max(first_seq),
+            (None, Some(BrowseStart::Sequence { sequence })) => (*sequence).max(first_seq),
+            _ => first_seq,
+        };
+
+        let mut items = Vec::new();
+        let end_seq = (start_seq + limit as u64 - 1).min(last_seq);
+        for seq in start_seq..=end_seq {
+            if let Ok(raw) = stream.direct_get(seq).await {
+                items.push(Message {
+                    id: Some(seq.to_string()),
+                    key: Some(raw.subject.as_str().as_bytes().to_vec()),
+                    headers: raw
+                        .headers
+                        .iter()
+                        .map(|(k, v)| Header {
+                            key: k.to_string(),
+                            value: format!("{v:?}").into_bytes(),
+                        })
+                        .collect(),
+                    payload: raw.payload.to_vec(),
+                    timestamp: None,
+                    position: Some(MessagePosition::JetStream { sequence: seq }),
+                    metadata: BTreeMap::new(),
+                });
+            }
+        }
+
+        let next_cursor = if end_seq < last_seq {
+            Some((end_seq + 1).to_string())
+        } else {
+            None
+        };
+        Ok(Page { items, next_cursor })
+    }
+}
+
+#[async_trait]
+impl Tailer for NatsConnector {
+    fn tail_mode(&self) -> TailMode {
+        TailMode::TemporaryResource
+    }
+
+    fn supported_start_points(&self) -> Vec<StartPointKind> {
+        vec![
+            StartPointKind::Latest,
+            StartPointKind::Earliest,
+            StartPointKind::Sequence,
+        ]
+    }
+
+    async fn start(
+        &self,
+        source: &ResourceId,
+        options: TailOptions,
+    ) -> connector_sdk::Result<TailHandle> {
+        let compiled = CompiledTailFilter::compile(options.filter)?;
+        let (tx, rx) = mpsc::channel(256);
+        let cancel = CancellationToken::new();
+        let cancel_clone = cancel.clone();
+
+        if let Some(stream_name) = source.as_str().strip_prefix("stream:") {
+            let stream = self
+                .js
+                .get_stream(stream_name)
+                .await
+                .map_err(|e| ConnectorError::new(ConnectorErrorKind::NotFound, e.to_string()))?;
+            let deliver_policy = match options.start {
+                StartPoint::Earliest => DeliverPolicy::All,
+                StartPoint::Sequence { value } => DeliverPolicy::ByStartSequence {
+                    start_sequence: value,
+                },
+                _ => DeliverPolicy::New,
+            };
+            let consumer = stream
+                .create_consumer(pull::Config {
+                    deliver_policy,
+                    ..Default::default()
+                })
+                .await
+                .map_err(|e| ConnectorError::new(ConnectorErrorKind::Broker, e.to_string()))?;
+            let mut messages = consumer
+                .messages()
+                .await
+                .map_err(|e| ConnectorError::new(ConnectorErrorKind::Broker, e.to_string()))?;
+
+            tokio::spawn(async move {
+                let mut batch = Vec::new();
+                let mut interval = tokio::time::interval(Duration::from_millis(100));
+                loop {
+                    tokio::select! {
+                        _ = cancel_clone.cancelled() => {
+                            let _ = tx.send(TailEvent::Ended { reason: "Cancelled".into() }).await;
+                            break;
+                        }
+                        _ = interval.tick() => {
+                            if !batch.is_empty() {
+                                let msgs = std::mem::take(&mut batch);
+                                if tx.send(TailEvent::Messages { messages: msgs, dropped: 0 }).await.is_err() {
+                                    break;
+                                }
+                            }
+                        }
+                        maybe = messages.next() => {
+                            if let Some(Ok(m)) = maybe {
+                                let seq = m.info().map(|i| i.stream_sequence).unwrap_or(0);
+                                let msg = Message {
+                                    id: Some(seq.to_string()),
+                                    key: Some(m.subject.as_str().as_bytes().to_vec()),
+                                    headers: vec![],
+                                    payload: m.payload.to_vec(),
+                                    timestamp: None,
+                                    position: Some(MessagePosition::JetStream { sequence: seq }),
+                                    metadata: BTreeMap::new(),
+                                };
+                                let _ = m.ack().await;
+                                if compiled.matches(&msg) {
+                                    batch.push(msg);
+                                }
+                            } else {
+                                break;
+                            }
+                        }
+                    }
+                }
+            });
+        } else {
+            // Core NATS ephemeral subscription
+            let mut sub = self
+                .client
+                .subscribe(source.as_str().to_string())
+                .await
+                .map_err(|e| ConnectorError::new(ConnectorErrorKind::Broker, e.to_string()))?;
+            tokio::spawn(async move {
+                loop {
+                    tokio::select! {
+                        _ = cancel_clone.cancelled() => {
+                            let _ = sub.unsubscribe().await;
+                            let _ = tx.send(TailEvent::Ended { reason: "Cancelled".into() }).await;
+                            break;
+                        }
+                        maybe = sub.next() => {
+                            if let Some(m) = maybe {
+                                let msg = Message {
+                                    id: None,
+                                    key: Some(m.subject.as_str().as_bytes().to_vec()),
+                                    headers: vec![],
+                                    payload: m.payload.to_vec(),
+                                    timestamp: None,
+                                    position: None,
+                                    metadata: BTreeMap::new(),
+                                };
+                                if compiled.matches(&msg) {
+                                    if tx.send(TailEvent::Messages { messages: vec![msg], dropped: 0 }).await.is_err() {
+                                        break;
+                                    }
+                                }
+                            } else {
+                                break;
+                            }
+                        }
+                    }
+                }
+            });
+        }
+
+        Ok(TailHandle { rx, cancel })
+    }
+}
+
+#[async_trait]
+impl FailureStore for NatsConnector {
+    async fn list_failure_stores(&self) -> connector_sdk::Result<Vec<FailureStoreInfo>> {
+        Ok(self
+            .failure_mappings
+            .iter()
+            .map(|m| FailureStoreInfo {
+                id: ResourceId::new(format!("stream:{}", m.source)),
+                name: m.source.clone(),
+                target_resource: Some(ResourceId::new(&m.target)),
+                native: false,
+                count: None,
+            })
+            .collect())
+    }
+
+    async fn list_failed(
+        &self,
+        store: &ResourceId,
+        page: PageRequest,
+    ) -> connector_sdk::Result<FailedPage> {
+        let p = self
+            .browse(
+                store,
+                BrowseQuery {
+                    page,
+                    start: None,
+                    partition: None,
+                },
+            )
+            .await?;
+        let items = p
+            .items
+            .into_iter()
+            .map(|m| FailedItem {
+                reference: MessageRef {
+                    id: m.id.clone().unwrap_or_default(),
+                    position: m.position.clone(),
+                    receipt: None,
+                },
+                message: m,
+                reason: None,
+                error_detail: None,
+                attempts: None,
+                original_resource: None,
+                metadata: BTreeMap::new(),
+            })
+            .collect();
+        Ok(Page {
+            items,
+            next_cursor: p.next_cursor,
+        })
+    }
+
+    async fn retry(
+        &self,
+        store: &ResourceId,
+        items: &[MessageRef],
+        options: RetryOptions,
+    ) -> connector_sdk::Result<Vec<ItemResult>> {
+        let target = options.target_override.ok_or_else(|| {
+            ConnectorError::new(
+                ConnectorErrorKind::InvalidRequest,
+                "Target subject required for NATS retry",
+            )
+        })?;
+        let page = self
+            .list_failed(
+                store,
+                PageRequest {
+                    limit: 200,
+                    cursor: None,
+                },
+            )
+            .await?;
+        let mut results = Vec::new();
+        for item_ref in items {
+            if let Some(found) = page.items.iter().find(|f| f.reference.id == item_ref.id) {
+                match self
+                    .publish(
+                        &target,
+                        NewMessage {
+                            key: found.message.key.clone(),
+                            headers: found.message.headers.clone(),
+                            payload: found.message.payload.clone(),
+                            attributes: BTreeMap::new(),
+                        },
+                    )
+                    .await
+                {
+                    Ok(_) => results.push(ItemResult {
+                        reference: item_ref.clone(),
+                        outcome: ItemOutcome::Ok,
+                    }),
+                    Err(e) => results.push(ItemResult {
+                        reference: item_ref.clone(),
+                        outcome: ItemOutcome::Failed { error: e.message },
+                    }),
+                }
+            }
+        }
+        Ok(results)
+    }
+}
+
+#[async_trait]
+impl TopologyProvider for NatsConnector {
+    async fn topology(&self) -> connector_sdk::Result<Topology> {
+        let nodes = self
+            .urls
+            .iter()
+            .enumerate()
+            .map(|(i, u)| TopologyNode {
+                id: format!("nats-{i}"),
+                name: Some(format!("NATS Server {i}")),
+                endpoint: Some(u.clone()),
+                role: Some(NodeRole::Server),
+                health: Health::Healthy,
+                version: None,
+                metadata: self
+                    .monitoring_url
+                    .as_ref()
+                    .map(|m| BTreeMap::from([("monitoring_url".into(), serde_json::json!(m))]))
+                    .unwrap_or_default(),
+            })
+            .collect();
+        Ok(Topology {
+            kind: TopologyKind::Cluster,
+            id: None,
+            name: Some("NATS Deployment".into()),
+            nodes,
+            edges: vec![],
+            metadata: BTreeMap::new(),
+        })
+    }
+}
