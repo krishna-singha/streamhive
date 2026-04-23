@@ -12,10 +12,13 @@ crate-type = ["staticlib", "cdylib", "rlib"]
 tauri-build = { version = "2", features = [] }
 
 [dependencies]
+connector-bullmq = { path = "../crates/connector-bullmq" }
 connector-fake = { path = "../crates/connector-fake" }
 connector-kafka = { path = "../crates/connector-kafka" }
 connector-rabbitmq = { path = "../crates/connector-rabbitmq" }
+connector-redis-streams = { path = "../crates/connector-redis-streams" }
 connector-sdk = { path = "../crates/connector-sdk" }
+connector-sidekiq = { path = "../crates/connector-sidekiq" }
 fixtures = { path = "../crates/fixtures" }
 serde.workspace = true
 serde_json.workspace = true
