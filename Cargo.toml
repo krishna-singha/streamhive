@@ -6,6 +6,7 @@ members = [
     "crates/fixtures",
     "crates/connector-fake",
     "crates/connector-kafka",
+    "crates/connector-rabbitmq",
     "src-tauri",
 ]
 

@@ -1,5 +1,6 @@
 use connector_fake::FakeConnectorFactory;
 use connector_kafka::KafkaConnectorFactory;
+use connector_rabbitmq::RabbitMqConnectorFactory;
 use connector_sdk::{ConfigSchema, ConnectorFactory};
 use serde::Serialize;
 use std::{collections::BTreeMap, sync::Arc};
@@ -22,6 +23,7 @@ impl ConnectorRegistry {
         };
         reg.register(Arc::new(FakeConnectorFactory));
         reg.register(Arc::new(KafkaConnectorFactory));
+        reg.register(Arc::new(RabbitMqConnectorFactory));
         reg
     }
 

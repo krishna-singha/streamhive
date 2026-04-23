@@ -1,0 +1,967 @@
+use async_trait::async_trait;
+use connector_sdk::{
+    BrowseCapability, BrowseMode, BrowseQuery, Browser, CapabilitySet, CompiledTailFilter,
+    ConfigField, ConfigSchema, ConnectionInfo, Connector, ConnectorConfig, ConnectorError,
+    ConnectorErrorKind, ConnectorFactory, ConnectorMetadata, CreateResource, FailedItem,
+    FailedPage, FailureStore, FailureStoreInfo, FieldKind, FilterCapability, Header, Health,
+    ItemOutcome, ItemResult, Message, MessagePage, MessagePosition, MessageRef, NewMessage,
+    NodeRole, Page, PageRequest, PublishResult, Publisher, Resource, ResourceCreate,
+    ResourceDelete, ResourceDetails, ResourceDiscovery, ResourceId, ResourceKind, ResourcePage,
+    ResourcePurge, RetryOptions, Secrets, StartPointKind, TailCapability, TailEvent, TailHandle,
+    TailMode, TailOptions, Tailer, Topology, TopologyKind, TopologyNode, TopologyProvider,
+};
+use futures::StreamExt;
+use lapin::{
+    options::{
+        BasicAckOptions, BasicConsumeOptions, BasicGetOptions, BasicNackOptions,
+        BasicPublishOptions, ConfirmSelectOptions, ExchangeDeclareOptions, ExchangeDeleteOptions,
+        QueueBindOptions, QueueDeclareOptions, QueueDeleteOptions, QueuePurgeOptions,
+    },
+    types::{AMQPValue, FieldTable, ShortString},
+    BasicProperties, Channel, Connection, ConnectionProperties, ExchangeKind,
+};
+use serde::Deserialize;
+use std::{collections::BTreeMap, sync::Arc, time::Duration};
+use tokio::sync::{mpsc, RwLock};
+use tokio_util::sync::CancellationToken;
+
+pub struct RabbitMqConnectorFactory;
+
+#[async_trait]
+impl ConnectorFactory for RabbitMqConnectorFactory {
+    fn kind(&self) -> &'static str {
+        "rabbitmq"
+    }
+
+    fn display_name(&self) -> &'static str {
+        "RabbitMQ"
+    }
+
+    fn config_schema(&self) -> ConfigSchema {
+        ConfigSchema {
+            fields: vec![
+                ConfigField {
+                    key: "amqp_urls".into(),
+                    label: "AMQP Endpoints".into(),
+                    kind: FieldKind::StringList,
+                    required: true,
+                    default_value: Some(serde_json::json!(["amqp://127.0.0.1:5672"])),
+                    placeholder: Some("amqp://host1:5672, amqps://host2:5671".into()),
+                    options: vec![],
+                    help: Some("Multiple AMQP endpoints for failover".into()),
+                },
+                ConfigField {
+                    key: "management_url".into(),
+                    label: "Management HTTP API URL".into(),
+                    kind: FieldKind::Text,
+                    required: false,
+                    default_value: Some(serde_json::json!("http://127.0.0.1:15672")),
+                    placeholder: Some("https://rabbit-1.example.com:15671".into()),
+                    options: vec![],
+                    help: Some("Used for queue/exchange discovery and cluster topology".into()),
+                },
+                ConfigField {
+                    key: "vhost".into(),
+                    label: "Virtual Host".into(),
+                    kind: FieldKind::Text,
+                    required: false,
+                    default_value: Some(serde_json::json!("/")),
+                    placeholder: Some("/".into()),
+                    options: vec![],
+                    help: None,
+                },
+                ConfigField {
+                    key: "username".into(),
+                    label: "Username".into(),
+                    kind: FieldKind::Text,
+                    required: false,
+                    default_value: Some(serde_json::json!("guest")),
+                    placeholder: Some("guest".into()),
+                    options: vec![],
+                    help: None,
+                },
+                ConfigField {
+                    key: "password".into(),
+                    label: "Password".into(),
+                    kind: FieldKind::Secret,
+                    required: false,
+                    default_value: None,
+                    placeholder: None,
+                    options: vec![],
+                    help: None,
+                },
+            ],
+        }
+    }
+
+    async fn connect(
+        &self,
+        config: &ConnectorConfig,
+        secrets: &Secrets,
+    ) -> connector_sdk::Result<Arc<dyn Connector>> {
+        let urls = extract_urls(config)?;
+        let management_url = config
+            .settings
+            .get("management_url")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(String::from);
+        let vhost = config
+            .settings
+            .get("vhost")
+            .and_then(|v| v.as_str())
+            .unwrap_or("/")
+            .to_string();
+        let username = config
+            .settings
+            .get("username")
+            .and_then(|v| v.as_str())
+            .unwrap_or("guest")
+            .to_string();
+        let password = secrets.get("password").unwrap_or("guest").to_string();
+
+        let conn = RabbitMqConnector::connect(urls, management_url, vhost, username, password).await?;
+        Ok(Arc::new(conn))
+    }
+}
+
+fn extract_urls(config: &ConnectorConfig) -> connector_sdk::Result<Vec<String>> {
+    if let Some(arr) = config.settings.get("amqp_urls").and_then(|v| v.as_array()) {
+        let urls: Vec<String> = arr
+            .iter()
+            .filter_map(|v| v.as_str().map(str::trim))
+            .filter(|s| !s.is_empty())
+            .map(String::from)
+            .collect();
+        if !urls.is_empty() {
+            return Ok(urls);
+        }
+    }
+    Err(ConnectorError::new(
+        ConnectorErrorKind::InvalidRequest,
+        "At least one AMQP endpoint is required",
+    ))
+}
+
+pub struct RabbitMqConnector {
+    conn: RwLock<Option<Connection>>,
+    management_url: Option<String>,
+    vhost: String,
+    username: String,
+    password: String,
+    http: reqwest::Client,
+}
+
+impl RabbitMqConnector {
+    async fn connect(
+        urls: Vec<String>,
+        management_url: Option<String>,
+        vhost: String,
+        username: String,
+        password: String,
+    ) -> connector_sdk::Result<Self> {
+        let mut last_err = None;
+        for base_url in &urls {
+            let full = inject_vhost_and_creds(base_url, &username, &password, &vhost);
+            match Connection::connect(&full, ConnectionProperties::default()).await {
+                Ok(c) => {
+                    return Ok(Self {
+                        conn: RwLock::new(Some(c)),
+                        management_url,
+                        vhost,
+                        username,
+                        password,
+                        http: reqwest::Client::builder()
+                            .timeout(Duration::from_secs(10))
+                            .build()
+                            .unwrap_or_default(),
+                    });
+                }
+                Err(e) => last_err = Some(e.to_string()),
+            }
+        }
+        Err(ConnectorError::new(
+            ConnectorErrorKind::Connection,
+            last_err.unwrap_or_else(|| "Failed to connect to RabbitMQ".into()),
+        ))
+    }
+
+    async fn channel(&self) -> connector_sdk::Result<Channel> {
+        let guard = self.conn.read().await;
+        let conn = guard.as_ref().ok_or_else(|| {
+            ConnectorError::new(ConnectorErrorKind::Connection, "RabbitMQ is disconnected")
+        })?;
+        conn.create_channel()
+            .await
+            .map_err(|e| ConnectorError::new(ConnectorErrorKind::Broker, e.to_string()))
+    }
+
+    async fn mgmt_get<T: for<'de> Deserialize<'de>>(&self, path: &str) -> connector_sdk::Result<T> {
+        let base = self.management_url.as_ref().ok_or_else(|| {
+            ConnectorError::new(
+                ConnectorErrorKind::Unsupported,
+                "Management HTTP API URL is not configured",
+            )
+        })?;
+        let url = format!("{}{}", base.trim_end_matches('/'), path);
+        let resp = self
+            .http
+            .get(&url)
+            .basic_auth(&self.username, Some(&self.password))
+            .send()
+            .await
+            .map_err(|e| ConnectorError::new(ConnectorErrorKind::Connection, e.to_string()))?;
+        if !resp.status().is_success() {
+            return Err(ConnectorError::new(
+                ConnectorErrorKind::Broker,
+                format!("Management API returned HTTP {}", resp.status()),
+            ));
+        }
+        resp.json::<T>()
+            .await
+            .map_err(|e| ConnectorError::new(ConnectorErrorKind::Broker, e.to_string()))
+    }
+}
+
+fn inject_vhost_and_creds(url: &str, user: &str, pass: &str, vhost: &str) -> String {
+    if url.contains('@') {
+        return url.to_string();
+    }
+    if let Some((scheme, rest)) = url.split_once("://") {
+        let enc_u = urlencoding::encode(user);
+        let enc_p = urlencoding::encode(pass);
+        let enc_v = urlencoding::encode(vhost);
+        let host = rest.trim_end_matches('/');
+        format!("{scheme}://{enc_u}:{enc_p}@{host}/{enc_v}")
+    } else {
+        url.to_string()
+    }
+}
+
+#[derive(Deserialize)]
+struct MgmtQueue {
+    name: String,
+    #[serde(default)]
+    messages: u64,
+    #[serde(default)]
+    consumers: u64,
+    #[serde(default)]
+    durable: bool,
+    #[serde(default)]
+    arguments: BTreeMap<String, serde_json::Value>,
+}
+
+#[derive(Deserialize)]
+struct MgmtExchange {
+    name: String,
+    #[serde(rename = "type")]
+    kind: String,
+    #[serde(default)]
+    durable: bool,
+}
+
+#[derive(Deserialize)]
+struct MgmtNode {
+    name: String,
+    #[serde(default)]
+    running: bool,
+    #[serde(default)]
+    mem_used: u64,
+    #[serde(default)]
+    uptime: u64,
+}
+
+#[async_trait]
+impl Connector for RabbitMqConnector {
+    fn metadata(&self) -> ConnectorMetadata {
+        ConnectorMetadata {
+            kind: "rabbitmq".into(),
+            display_name: "RabbitMQ".into(),
+            version: None,
+        }
+    }
+
+    fn capabilities(&self) -> CapabilitySet {
+        CapabilitySet {
+            resource_discovery: self.management_url.is_some(),
+            resource_create: true,
+            resource_update: false,
+            resource_delete: true,
+            resource_purge: true,
+            publish: true,
+            browse: Some(BrowseCapability {
+                mode: BrowseMode::ReceiveAffectsDelivery,
+                max_page_size: 100,
+                seek_offset: false,
+                seek_timestamp: false,
+            }),
+            tail: Some(TailCapability {
+                mode: TailMode::TemporaryResource,
+                start_points: vec![StartPointKind::Latest],
+                partitions: false,
+                filters: FilterCapability {
+                    key: false,
+                    headers: true,
+                    payload_text: true,
+                    payload_regex: true,
+                    json_field: false,
+                },
+            }),
+            delivery_control: true,
+            consumer_groups: false,
+            failure_store: self.management_url.is_some(),
+            topology: self.management_url.is_some(),
+            jobs: false,
+        }
+    }
+
+    async fn test(&self) -> connector_sdk::Result<ConnectionInfo> {
+        let ch = self.channel().await?;
+        let _ = ch.close(200, "test").await;
+        Ok(ConnectionInfo {
+            status: "connected".into(),
+            version: None,
+            details: BTreeMap::from([("vhost".into(), serde_json::json!(self.vhost))]),
+        })
+    }
+
+    async fn disconnect(&self) -> connector_sdk::Result<()> {
+        if let Some(conn) = self.conn.write().await.take() {
+            let _ = conn.close(200, "disconnect").await;
+        }
+        Ok(())
+    }
+
+    fn as_resource_discovery(&self) -> Option<&dyn ResourceDiscovery> {
+        Some(self)
+    }
+    fn as_resource_create(&self) -> Option<&dyn ResourceCreate> {
+        Some(self)
+    }
+    fn as_resource_delete(&self) -> Option<&dyn ResourceDelete> {
+        Some(self)
+    }
+    fn as_resource_purge(&self) -> Option<&dyn ResourcePurge> {
+        Some(self)
+    }
+    fn as_publisher(&self) -> Option<&dyn Publisher> {
+        Some(self)
+    }
+    fn as_browser(&self) -> Option<&dyn Browser> {
+        Some(self)
+    }
+    fn as_tailer(&self) -> Option<&dyn Tailer> {
+        Some(self)
+    }
+    fn as_failure_store(&self) -> Option<&dyn FailureStore> {
+        Some(self)
+    }
+    fn as_topology_provider(&self) -> Option<&dyn TopologyProvider> {
+        Some(self)
+    }
+}
+
+#[async_trait]
+impl ResourceDiscovery for RabbitMqConnector {
+    async fn list_resources(
+        &self,
+        _parent: Option<&ResourceId>,
+        page: PageRequest,
+    ) -> connector_sdk::Result<ResourcePage> {
+        let enc_vhost = urlencoding::encode(&self.vhost);
+        let queues: Vec<MgmtQueue> = self.mgmt_get(&format!("/api/queues/{enc_vhost}")).await?;
+        let exchanges: Vec<MgmtExchange> = self
+            .mgmt_get(&format!("/api/exchanges/{enc_vhost}"))
+            .await
+            .unwrap_or_default();
+
+        let mut all: Vec<Resource> = queues
+            .into_iter()
+            .map(|q| Resource {
+                id: ResourceId::new(format!("queue:{}", q.name)),
+                kind: ResourceKind::Queue,
+                name: q.name,
+                parent: None,
+                metadata: BTreeMap::from([
+                    ("messages".into(), serde_json::json!(q.messages)),
+                    ("consumers".into(), serde_json::json!(q.consumers)),
+                    ("durable".into(), serde_json::json!(q.durable)),
+                    ("arguments".into(), serde_json::json!(q.arguments)),
+                ]),
+            })
+            .collect();
+
+        for ex in exchanges {
+            if ex.name.is_empty() {
+                continue;
+            }
+            all.push(Resource {
+                id: ResourceId::new(format!("exchange:{}", ex.name)),
+                kind: ResourceKind::Exchange,
+                name: ex.name,
+                parent: None,
+                metadata: BTreeMap::from([
+                    ("type".into(), serde_json::json!(ex.kind)),
+                    ("durable".into(), serde_json::json!(ex.durable)),
+                ]),
+            });
+        }
+
+        let limit = PageRequest::bounded(page.limit, 200);
+        let offset: usize = page.cursor.as_deref().and_then(|c| c.parse().ok()).unwrap_or(0);
+        let items: Vec<Resource> = all.iter().skip(offset).take(limit).cloned().collect();
+        let next_cursor = if offset + items.len() < all.len() {
+            Some((offset + items.len()).to_string())
+        } else {
+            None
+        };
+        Ok(Page { items, next_cursor })
+    }
+
+    async fn describe(&self, id: &ResourceId) -> connector_sdk::Result<ResourceDetails> {
+        let name = strip_prefix(id.as_str());
+        Ok(ResourceDetails {
+            resource: Resource {
+                id: id.clone(),
+                kind: if id.as_str().starts_with("exchange:") {
+                    ResourceKind::Exchange
+                } else {
+                    ResourceKind::Queue
+                },
+                name: name.to_string(),
+                parent: None,
+                metadata: BTreeMap::new(),
+            },
+            attributes: BTreeMap::new(),
+            children: vec![],
+        })
+    }
+}
+
+#[async_trait]
+impl ResourceCreate for RabbitMqConnector {
+    async fn create(&self, request: CreateResource) -> connector_sdk::Result<Resource> {
+        let ch = self.channel().await?;
+        let durable = request
+            .options
+            .get("durable")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(true);
+        match request.kind {
+            ResourceKind::Exchange => {
+                let kind_str = request
+                    .options
+                    .get("type")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("topic");
+                let ex_kind = match kind_str {
+                    "direct" => ExchangeKind::Direct,
+                    "fanout" => ExchangeKind::Fanout,
+                    "headers" => ExchangeKind::Headers,
+                    _ => ExchangeKind::Topic,
+                };
+                ch.exchange_declare(
+                    &request.name,
+                    ex_kind,
+                    ExchangeDeclareOptions {
+                        durable,
+                        ..Default::default()
+                    },
+                    FieldTable::default(),
+                )
+                .await
+                .map_err(|e| ConnectorError::new(ConnectorErrorKind::Broker, e.to_string()))?;
+                Ok(Resource {
+                    id: ResourceId::new(format!("exchange:{}", request.name)),
+                    kind: ResourceKind::Exchange,
+                    name: request.name,
+                    parent: None,
+                    metadata: BTreeMap::new(),
+                })
+            }
+            _ => {
+                ch.queue_declare(
+                    &request.name,
+                    QueueDeclareOptions {
+                        durable,
+                        ..Default::default()
+                    },
+                    FieldTable::default(),
+                )
+                .await
+                .map_err(|e| ConnectorError::new(ConnectorErrorKind::Broker, e.to_string()))?;
+                Ok(Resource {
+                    id: ResourceId::new(format!("queue:{}", request.name)),
+                    kind: ResourceKind::Queue,
+                    name: request.name,
+                    parent: None,
+                    metadata: BTreeMap::new(),
+                })
+            }
+        }
+    }
+}
+
+#[async_trait]
+impl ResourceDelete for RabbitMqConnector {
+    async fn delete(&self, id: &ResourceId) -> connector_sdk::Result<()> {
+        let ch = self.channel().await?;
+        let raw = id.as_str();
+        if let Some(ex) = raw.strip_prefix("exchange:") {
+            ch.exchange_delete(ex, ExchangeDeleteOptions::default())
+                .await
+                .map_err(|e| ConnectorError::new(ConnectorErrorKind::Broker, e.to_string()))?;
+        } else {
+            let q = strip_prefix(raw);
+            ch.queue_delete(q, QueueDeleteOptions::default())
+                .await
+                .map_err(|e| ConnectorError::new(ConnectorErrorKind::Broker, e.to_string()))?;
+        }
+        Ok(())
+    }
+}
+
+#[async_trait]
+impl ResourcePurge for RabbitMqConnector {
+    async fn purge(&self, id: &ResourceId) -> connector_sdk::Result<()> {
+        let ch = self.channel().await?;
+        let q = strip_prefix(id.as_str());
+        ch.queue_purge(q, QueuePurgeOptions::default())
+            .await
+            .map_err(|e| ConnectorError::new(ConnectorErrorKind::Broker, e.to_string()))?;
+        Ok(())
+    }
+}
+
+#[async_trait]
+impl Publisher for RabbitMqConnector {
+    async fn publish(
+        &self,
+        target: &ResourceId,
+        message: NewMessage,
+    ) -> connector_sdk::Result<PublishResult> {
+        let ch = self.channel().await?;
+        ch.confirm_select(ConfirmSelectOptions::default())
+            .await
+            .map_err(|e| ConnectorError::new(ConnectorErrorKind::Broker, e.to_string()))?;
+
+        let (exchange, routing_key) = if let Some(ex) = target.as_str().strip_prefix("exchange:") {
+            let rk = message
+                .key
+                .as_deref()
+                .map(|b| String::from_utf8_lossy(b).to_string())
+                .unwrap_or_default();
+            (ex.to_string(), rk)
+        } else {
+            (String::new(), strip_prefix(target.as_str()).to_string())
+        };
+
+        let mut ft = FieldTable::default();
+        for h in &message.headers {
+            ft.insert(
+                ShortString::from(h.key.clone()),
+                AMQPValue::LongString(String::from_utf8_lossy(&h.value).to_string().into()),
+            );
+        }
+        let props = BasicProperties::default().with_headers(ft);
+
+        let confirm = ch
+            .basic_publish(
+                &exchange,
+                &routing_key,
+                BasicPublishOptions::default(),
+                &message.payload,
+                props,
+            )
+            .await
+            .map_err(|e| ConnectorError::new(ConnectorErrorKind::Broker, e.to_string()))?
+            .await
+            .map_err(|e| ConnectorError::new(ConnectorErrorKind::Broker, e.to_string()))?;
+
+        if confirm.is_nack() {
+            return Err(ConnectorError::new(
+                ConnectorErrorKind::Broker,
+                "RabbitMQ broker nacked publish",
+            ));
+        }
+
+        Ok(PublishResult {
+            id: None,
+            position: None,
+            metadata: BTreeMap::new(),
+        })
+    }
+}
+
+#[async_trait]
+impl Browser for RabbitMqConnector {
+    fn browse_mode(&self) -> BrowseMode {
+        BrowseMode::ReceiveAffectsDelivery
+    }
+
+    async fn browse(
+        &self,
+        source: &ResourceId,
+        query: BrowseQuery,
+    ) -> connector_sdk::Result<MessagePage> {
+        let ch = self.channel().await?;
+        let queue = strip_prefix(source.as_str());
+        let limit = PageRequest::bounded(query.page.limit, 100);
+        let mut items = Vec::new();
+        let mut tags = Vec::new();
+
+        for _ in 0..limit {
+            match ch
+                .basic_get(queue, BasicGetOptions { no_ack: false })
+                .await
+                .map_err(|e| ConnectorError::new(ConnectorErrorKind::Broker, e.to_string()))?
+            {
+                Some(get_res) => {
+                    tags.push(get_res.delivery_tag);
+                    items.push(delivery_to_message(&get_res.delivery));
+                }
+                None => break,
+            }
+        }
+
+        // Requeue all inspected deliveries
+        for tag in tags {
+            let _ = ch
+                .basic_nack(
+                    tag,
+                    BasicNackOptions {
+                        multiple: false,
+                        requeue: true,
+                    },
+                )
+                .await;
+        }
+
+        Ok(Page {
+            items,
+            next_cursor: None,
+        })
+    }
+}
+
+#[async_trait]
+impl Tailer for RabbitMqConnector {
+    fn tail_mode(&self) -> TailMode {
+        TailMode::TemporaryResource
+    }
+
+    fn supported_start_points(&self) -> Vec<StartPointKind> {
+        vec![StartPointKind::Latest]
+    }
+
+    async fn start(
+        &self,
+        source: &ResourceId,
+        options: TailOptions,
+    ) -> connector_sdk::Result<TailHandle> {
+        let compiled = CompiledTailFilter::compile(options.filter)?;
+        let ch = self.channel().await?;
+        let exchange = strip_prefix(source.as_str()).to_string();
+
+        let q = ch
+            .queue_declare(
+                "",
+                QueueDeclareOptions {
+                    exclusive: true,
+                    auto_delete: true,
+                    durable: false,
+                    ..Default::default()
+                },
+                FieldTable::default(),
+            )
+            .await
+            .map_err(|e| ConnectorError::new(ConnectorErrorKind::Broker, e.to_string()))?;
+        let temp_name = q.name().as_str().to_string();
+
+        ch.queue_bind(
+            &temp_name,
+            &exchange,
+            "#",
+            QueueBindOptions::default(),
+            FieldTable::default(),
+        )
+        .await
+        .map_err(|e| ConnectorError::new(ConnectorErrorKind::Broker, e.to_string()))?;
+
+        let mut consumer = ch
+            .basic_consume(
+                &temp_name,
+                "streamhive-tail",
+                BasicConsumeOptions {
+                    no_ack: true,
+                    exclusive: true,
+                    ..Default::default()
+                },
+                FieldTable::default(),
+            )
+            .await
+            .map_err(|e| ConnectorError::new(ConnectorErrorKind::Broker, e.to_string()))?;
+
+        let (tx, rx) = mpsc::channel(256);
+        let cancel = CancellationToken::new();
+        let cancel_clone = cancel.clone();
+
+        tokio::spawn(async move {
+            let mut batch = Vec::new();
+            let mut interval = tokio::time::interval(Duration::from_millis(100));
+            loop {
+                tokio::select! {
+                    _ = cancel_clone.cancelled() => {
+                        let _ = ch.queue_delete(&temp_name, QueueDeleteOptions::default()).await;
+                        let _ = tx.send(TailEvent::Ended { reason: "Cancelled".into() }).await;
+                        break;
+                    }
+                    _ = interval.tick() => {
+                        if !batch.is_empty() {
+                            let msgs = std::mem::take(&mut batch);
+                            if tx.send(TailEvent::Messages { messages: msgs, dropped: 0 }).await.is_err() {
+                                break;
+                            }
+                        }
+                    }
+                    maybe = consumer.next() => {
+                        match maybe {
+                            Some(Ok(delivery)) => {
+                                let msg = delivery_to_message(&delivery);
+                                if compiled.matches(&msg) {
+                                    batch.push(msg);
+                                }
+                            }
+                            _ => break,
+                        }
+                    }
+                }
+            }
+        });
+
+        Ok(TailHandle { rx, cancel })
+    }
+}
+
+#[async_trait]
+impl FailureStore for RabbitMqConnector {
+    async fn list_failure_stores(&self) -> connector_sdk::Result<Vec<FailureStoreInfo>> {
+        let enc_vhost = urlencoding::encode(&self.vhost);
+        let queues: Vec<MgmtQueue> = self.mgmt_get(&format!("/api/queues/{enc_vhost}")).await?;
+        let mut dlqs = Vec::new();
+        for q in &queues {
+            if let Some(dlx) = q.arguments.get("x-dead-letter-exchange").and_then(|v| v.as_str()) {
+                let target_q = q
+                    .arguments
+                    .get("x-dead-letter-routing-key")
+                    .and_then(|v| v.as_str())
+                    .map(String::from);
+                dlqs.push(FailureStoreInfo {
+                    id: ResourceId::new(target_q.clone().unwrap_or_else(|| dlx.to_string())),
+                    name: format!("DLQ for {} (dlx: {dlx})", q.name),
+                    target_resource: Some(ResourceId::new(format!("queue:{}", q.name))),
+                    native: true,
+                    count: None,
+                });
+            }
+        }
+        Ok(dlqs)
+    }
+
+    async fn list_failed(
+        &self,
+        store: &ResourceId,
+        page: PageRequest,
+    ) -> connector_sdk::Result<FailedPage> {
+        let msg_page = self
+            .browse(
+                store,
+                BrowseQuery {
+                    page,
+                    start: None,
+                    partition: None,
+                },
+            )
+            .await?;
+        let items = msg_page
+            .items
+            .into_iter()
+            .enumerate()
+            .map(|(idx, m)| FailedItem {
+                reference: MessageRef {
+                    id: m.id.clone().unwrap_or_else(|| idx.to_string()),
+                    position: None,
+                    receipt: None,
+                },
+                message: m,
+                reason: Some("Dead-lettered".into()),
+                error_detail: None,
+                attempts: None,
+                original_resource: None,
+                metadata: BTreeMap::new(),
+            })
+            .collect();
+        Ok(Page {
+            items,
+            next_cursor: None,
+        })
+    }
+
+    async fn retry(
+        &self,
+        store: &ResourceId,
+        items: &[MessageRef],
+        options: RetryOptions,
+    ) -> connector_sdk::Result<Vec<ItemResult>> {
+        let target = options.target_override.ok_or_else(|| {
+            ConnectorError::new(
+                ConnectorErrorKind::InvalidRequest,
+                "Target queue/exchange required for RabbitMQ DLQ retry",
+            )
+        })?;
+        let ch = self.channel().await?;
+        let q = strip_prefix(store.as_str());
+        let mut results = Vec::new();
+        let wanted: std::collections::HashSet<&str> =
+            items.iter().map(|i| i.id.as_str()).collect();
+
+        for idx in 0..100 {
+            let Some(get_res) = ch
+                .basic_get(q, BasicGetOptions { no_ack: false })
+                .await
+                .map_err(|e| ConnectorError::new(ConnectorErrorKind::Broker, e.to_string()))?
+            else {
+                break;
+            };
+            let msg = delivery_to_message(&get_res.delivery);
+            let id = msg.id.clone().unwrap_or_else(|| idx.to_string());
+            if wanted.contains(id.as_str()) {
+                let pub_res = self
+                    .publish(
+                        &target,
+                        NewMessage {
+                            key: msg.key,
+                            headers: msg.headers,
+                            payload: msg.payload,
+                            attributes: BTreeMap::new(),
+                        },
+                    )
+                    .await;
+                match pub_res {
+                    Ok(_) => {
+                        let _ = ch
+                            .basic_ack(get_res.delivery_tag, BasicAckOptions { multiple: false })
+                            .await;
+                        results.push(ItemResult {
+                            reference: MessageRef {
+                                id,
+                                position: None,
+                                receipt: None,
+                            },
+                            outcome: ItemOutcome::Ok,
+                        });
+                    }
+                    Err(e) => {
+                        let _ = ch
+                            .basic_nack(
+                                get_res.delivery_tag,
+                                BasicNackOptions {
+                                    multiple: false,
+                                    requeue: true,
+                                },
+                            )
+                            .await;
+                        results.push(ItemResult {
+                            reference: MessageRef {
+                                id,
+                                position: None,
+                                receipt: None,
+                            },
+                            outcome: ItemOutcome::Failed { error: e.message },
+                        });
+                    }
+                }
+            } else {
+                let _ = ch
+                    .basic_nack(
+                        get_res.delivery_tag,
+                        BasicNackOptions {
+                            multiple: false,
+                            requeue: true,
+                        },
+                    )
+                    .await;
+            }
+        }
+        Ok(results)
+    }
+}
+
+#[async_trait]
+impl TopologyProvider for RabbitMqConnector {
+    async fn topology(&self) -> connector_sdk::Result<Topology> {
+        let nodes_raw: Vec<MgmtNode> = self.mgmt_get("/api/nodes").await?;
+        let nodes = nodes_raw
+            .into_iter()
+            .map(|n| TopologyNode {
+                id: n.name.clone(),
+                name: Some(n.name),
+                endpoint: None,
+                role: Some(NodeRole::Broker),
+                health: if n.running {
+                    Health::Healthy
+                } else {
+                    Health::Unhealthy
+                },
+                version: None,
+                metadata: BTreeMap::from([
+                    ("mem_used".into(), serde_json::json!(n.mem_used)),
+                    ("uptime".into(), serde_json::json!(n.uptime)),
+                ]),
+            })
+            .collect();
+        Ok(Topology {
+            kind: TopologyKind::Cluster,
+            id: None,
+            name: Some(format!("RabbitMQ ({})", self.vhost)),
+            nodes,
+            edges: vec![],
+            metadata: BTreeMap::new(),
+        })
+    }
+}
+
+fn strip_prefix(raw: &str) -> &str {
+    raw.strip_prefix("queue:")
+        .or_else(|| raw.strip_prefix("exchange:"))
+        .unwrap_or(raw)
+}
+
+fn delivery_to_message(d: &lapin::message::Delivery) -> Message {
+    let mut headers = Vec::new();
+    if let Some(ft) = d.properties.headers().as_ref() {
+        for (k, v) in ft.inner() {
+            headers.push(Header {
+                key: k.to_string(),
+                value: format!("{v:?}").into_bytes(),
+            });
+        }
+    }
+    Message {
+        id: d
+            .properties
+            .message_id()
+            .as_ref()
+            .map(|s| s.to_string())
+            .or_else(|| Some(d.delivery_tag.to_string())),
+        key: Some(d.routing_key.as_str().as_bytes().to_vec()),
+        headers,
+        payload: d.data.clone(),
+        timestamp: d.properties.timestamp().map(|t| (t as i64) * 1000),
+        position: Some(MessagePosition::Opaque {
+            value: format!("tag:{}", d.delivery_tag),
+        }),
+        metadata: BTreeMap::new(),
+    }
+}

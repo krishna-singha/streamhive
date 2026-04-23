@@ -14,6 +14,7 @@ tauri-build = { version = "2", features = [] }
 [dependencies]
 connector-fake = { path = "../crates/connector-fake" }
 connector-kafka = { path = "../crates/connector-kafka" }
+connector-rabbitmq = { path = "../crates/connector-rabbitmq" }
 connector-sdk = { path = "../crates/connector-sdk" }
 fixtures = { path = "../crates/fixtures" }
 serde.workspace = true
