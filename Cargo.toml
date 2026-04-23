@@ -4,9 +4,13 @@ members = [
     "crates/connector-sdk",
     "crates/store",
     "crates/fixtures",
+    "crates/redis-core",
     "crates/connector-fake",
     "crates/connector-kafka",
     "crates/connector-rabbitmq",
+    "crates/connector-redis-streams",
+    "crates/connector-bullmq",
+    "crates/connector-sidekiq",
     "src-tauri",
 ]
 
