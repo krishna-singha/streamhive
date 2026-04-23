@@ -1,0 +1,607 @@
+use async_trait::async_trait;
+use connector_sdk::{
+    BrowseCapability, BrowseMode, BrowseQuery, BrowseStart, Browser, CapabilitySet,
+    CompiledTailFilter, ConfigSchema, ConnectionInfo, Connector, ConnectorConfig, ConnectorError,
+    ConnectorErrorKind, ConnectorFactory, ConnectorMetadata, CreateResource, FailedItem,
+    FailedPage, FailureMapping, FailureStore, FailureStoreInfo, FilterCapability, Header,
+    ItemOutcome, ItemResult, Message, MessagePage, MessagePosition, MessageRef, NewMessage, Page,
+    PageRequest, PublishResult, Publisher, Resource, ResourceCreate, ResourceDelete,
+    ResourceDetails, ResourceDiscovery, ResourceId, ResourceKind, ResourcePage, ResourcePurge,
+    RetryOptions, Secrets, StartPoint, StartPointKind, TailCapability, TailEvent, TailHandle,
+    TailMode, TailOptions, Tailer, Topology, TopologyProvider,
+};
+use redis::Value;
+use redis_core::{value_to_string, RedisConfig, RedisCore};
+use std::{collections::BTreeMap, sync::Arc, time::Duration};
+use tokio::sync::mpsc;
+use tokio_util::sync::CancellationToken;
+
+pub struct RedisStreamsConnectorFactory;
+
+#[async_trait]
+impl ConnectorFactory for RedisStreamsConnectorFactory {
+    fn kind(&self) -> &'static str {
+        "redis_streams"
+    }
+
+    fn display_name(&self) -> &'static str {
+        "Redis Streams"
+    }
+
+    fn config_schema(&self) -> ConfigSchema {
+        ConfigSchema {
+            fields: RedisConfig::schema_fields(),
+        }
+    }
+
+    async fn connect(
+        &self,
+        config: &ConnectorConfig,
+        secrets: &Secrets,
+    ) -> connector_sdk::Result<Arc<dyn Connector>> {
+        let rc = RedisConfig::from_connector_config(config, secrets)?;
+        let core = RedisCore::connect(rc).await?;
+        Ok(Arc::new(RedisStreamsConnector {
+            core,
+            failure_mappings: config.failure_mappings.clone(),
+        }))
+    }
+}
+
+pub struct RedisStreamsConnector {
+    core: RedisCore,
+    failure_mappings: Vec<FailureMapping>,
+}
+
+#[async_trait]
+impl Connector for RedisStreamsConnector {
+    fn metadata(&self) -> ConnectorMetadata {
+        ConnectorMetadata {
+            kind: "redis_streams".into(),
+            display_name: "Redis Streams".into(),
+            version: None,
+        }
+    }
+
+    fn capabilities(&self) -> CapabilitySet {
+        CapabilitySet {
+            resource_discovery: true,
+            resource_create: true,
+            resource_update: false,
+            resource_delete: true,
+            resource_purge: true,
+            publish: true,
+            browse: Some(BrowseCapability {
+                mode: BrowseMode::ReadOnly,
+                max_page_size: 200,
+                seek_offset: false,
+                seek_timestamp: true,
+            }),
+            tail: Some(TailCapability {
+                mode: TailMode::ReadOnly,
+                start_points: vec![
+                    StartPointKind::Latest,
+                    StartPointKind::Earliest,
+                    StartPointKind::StreamId,
+                    StartPointKind::Timestamp,
+                ],
+                partitions: false,
+                filters: FilterCapability {
+                    key: true,
+                    headers: true,
+                    payload_text: true,
+                    payload_regex: true,
+                    json_field: false,
+                },
+            }),
+            delivery_control: false,
+            consumer_groups: true,
+            failure_store: !self.failure_mappings.is_empty(),
+            topology: true,
+            jobs: false,
+        }
+    }
+
+    async fn test(&self) -> connector_sdk::Result<ConnectionInfo> {
+        let pong = self.core.ping().await?;
+        Ok(ConnectionInfo {
+            status: "connected".into(),
+            version: None,
+            details: BTreeMap::from([("ping".into(), serde_json::json!(pong))]),
+        })
+    }
+
+    async fn disconnect(&self) -> connector_sdk::Result<()> {
+        Ok(())
+    }
+
+    fn as_resource_discovery(&self) -> Option<&dyn ResourceDiscovery> {
+        Some(self)
+    }
+    fn as_resource_create(&self) -> Option<&dyn ResourceCreate> {
+        Some(self)
+    }
+    fn as_resource_delete(&self) -> Option<&dyn ResourceDelete> {
+        Some(self)
+    }
+    fn as_resource_purge(&self) -> Option<&dyn ResourcePurge> {
+        Some(self)
+    }
+    fn as_publisher(&self) -> Option<&dyn Publisher> {
+        Some(self)
+    }
+    fn as_browser(&self) -> Option<&dyn Browser> {
+        Some(self)
+    }
+    fn as_tailer(&self) -> Option<&dyn Tailer> {
+        Some(self)
+    }
+    fn as_failure_store(&self) -> Option<&dyn FailureStore> {
+        if self.failure_mappings.is_empty() {
+            None
+        } else {
+            Some(self)
+        }
+    }
+    fn as_topology_provider(&self) -> Option<&dyn TopologyProvider> {
+        Some(self)
+    }
+}
+
+#[async_trait]
+impl ResourceDiscovery for RedisStreamsConnector {
+    async fn list_resources(
+        &self,
+        _parent: Option<&ResourceId>,
+        page: PageRequest,
+    ) -> connector_sdk::Result<ResourcePage> {
+        let keys = self.core.scan_keys("*", 500).await?;
+        let mut streams = Vec::new();
+        for k in keys {
+            let mut cmd = redis::cmd("TYPE");
+            cmd.arg(&k);
+            if let Ok(val) = self.core.query_value(&cmd).await {
+                if value_to_string(&val).as_deref() == Some("stream") {
+                    streams.push(Resource {
+                        id: ResourceId::new(&k),
+                        kind: ResourceKind::Stream,
+                        name: k,
+                        parent: None,
+                        metadata: BTreeMap::new(),
+                    });
+                }
+            }
+        }
+        streams.sort_by(|a, b| a.name.cmp(&b.name));
+        let limit = PageRequest::bounded(page.limit, 200);
+        let offset: usize = page.cursor.as_deref().and_then(|c| c.parse().ok()).unwrap_or(0);
+        let items: Vec<Resource> = streams.iter().skip(offset).take(limit).cloned().collect();
+        let next_cursor = if offset + items.len() < streams.len() {
+            Some((offset + items.len()).to_string())
+        } else {
+            None
+        };
+        Ok(Page { items, next_cursor })
+    }
+
+    async fn describe(&self, id: &ResourceId) -> connector_sdk::Result<ResourceDetails> {
+        let mut cmd = redis::cmd("XLEN");
+        cmd.arg(id.as_str());
+        let len_val = self.core.query_value(&cmd).await?;
+        let len = match len_val {
+            Value::Int(i) => i,
+            _ => 0,
+        };
+        Ok(ResourceDetails {
+            resource: Resource {
+                id: id.clone(),
+                kind: ResourceKind::Stream,
+                name: id.as_str().to_string(),
+                parent: None,
+                metadata: BTreeMap::from([("length".into(), serde_json::json!(len))]),
+            },
+            attributes: BTreeMap::from([("length".into(), serde_json::json!(len))]),
+            children: vec![],
+        })
+    }
+}
+
+#[async_trait]
+impl ResourceCreate for RedisStreamsConnector {
+    async fn create(&self, request: CreateResource) -> connector_sdk::Result<Resource> {
+        let mut cmd = redis::cmd("XGROUP");
+        cmd.arg("CREATE")
+            .arg(&request.name)
+            .arg("streamhive-init")
+            .arg("$")
+            .arg("MKSTREAM");
+        let _ = self.core.query_value(&cmd).await;
+        let mut del_grp = redis::cmd("XGROUP");
+        del_grp.arg("DESTROY").arg(&request.name).arg("streamhive-init");
+        let _ = self.core.query_value(&del_grp).await;
+
+        Ok(Resource {
+            id: ResourceId::new(&request.name),
+            kind: ResourceKind::Stream,
+            name: request.name,
+            parent: None,
+            metadata: BTreeMap::new(),
+        })
+    }
+}
+
+#[async_trait]
+impl ResourceDelete for RedisStreamsConnector {
+    async fn delete(&self, id: &ResourceId) -> connector_sdk::Result<()> {
+        let mut cmd = redis::cmd("DEL");
+        cmd.arg(id.as_str());
+        self.core.query_value(&cmd).await?;
+        Ok(())
+    }
+}
+
+#[async_trait]
+impl ResourcePurge for RedisStreamsConnector {
+    async fn purge(&self, id: &ResourceId) -> connector_sdk::Result<()> {
+        let mut cmd = redis::cmd("XTRIM");
+        cmd.arg(id.as_str()).arg("MAXLEN").arg(0);
+        self.core.query_value(&cmd).await?;
+        Ok(())
+    }
+}
+
+#[async_trait]
+impl Publisher for RedisStreamsConnector {
+    async fn publish(
+        &self,
+        target: &ResourceId,
+        message: NewMessage,
+    ) -> connector_sdk::Result<PublishResult> {
+        let mut cmd = redis::cmd("XADD");
+        cmd.arg(target.as_str()).arg("*");
+        if let Some(ref k) = message.key {
+            cmd.arg("key").arg(k.as_slice());
+        }
+        cmd.arg("payload").arg(message.payload.as_slice());
+        for h in &message.headers {
+            cmd.arg(&h.key).arg(h.value.as_slice());
+        }
+        let val = self.core.query_value(&cmd).await?;
+        let id = value_to_string(&val).unwrap_or_else(|| "*".into());
+        Ok(PublishResult {
+            id: Some(id.clone()),
+            position: Some(MessagePosition::RedisStream { id }),
+            metadata: BTreeMap::new(),
+        })
+    }
+}
+
+#[async_trait]
+impl Browser for RedisStreamsConnector {
+    fn browse_mode(&self) -> BrowseMode {
+        BrowseMode::ReadOnly
+    }
+
+    async fn browse(
+        &self,
+        source: &ResourceId,
+        query: BrowseQuery,
+    ) -> connector_sdk::Result<MessagePage> {
+        let limit = PageRequest::bounded(query.page.limit, 200);
+        let (reverse, start_id) = match (&query.page.cursor, &query.start) {
+            (Some(c), _) => (false, format!("({c}")),
+            (None, Some(BrowseStart::Latest)) => (true, "+".into()),
+            (None, Some(BrowseStart::StreamId { id })) => (false, id.clone()),
+            (None, Some(BrowseStart::Timestamp { timestamp_ms })) => {
+                (false, format!("{timestamp_ms}-0"))
+            }
+            _ => (false, "-".into()),
+        };
+
+        let mut cmd = if reverse {
+            redis::cmd("XREVRANGE")
+        } else {
+            redis::cmd("XRANGE")
+        };
+        if reverse {
+            cmd.arg(source.as_str()).arg(&start_id).arg("-");
+        } else {
+            cmd.arg(source.as_str()).arg(&start_id).arg("+");
+        }
+        cmd.arg("COUNT").arg(limit);
+
+        let val = self.core.query_value(&cmd).await?;
+        let items = parse_stream_entries(&val);
+        let next_cursor = if items.len() == limit {
+            items.last().and_then(|m| m.id.clone())
+        } else {
+            None
+        };
+        Ok(Page { items, next_cursor })
+    }
+}
+
+#[async_trait]
+impl Tailer for RedisStreamsConnector {
+    fn tail_mode(&self) -> TailMode {
+        TailMode::ReadOnly
+    }
+
+    fn supported_start_points(&self) -> Vec<StartPointKind> {
+        vec![
+            StartPointKind::Latest,
+            StartPointKind::Earliest,
+            StartPointKind::StreamId,
+            StartPointKind::Timestamp,
+        ]
+    }
+
+    async fn start(
+        &self,
+        source: &ResourceId,
+        options: TailOptions,
+    ) -> connector_sdk::Result<TailHandle> {
+        let compiled = CompiledTailFilter::compile(options.filter)?;
+        let mut last_id = match options.start {
+            StartPoint::Earliest => "0-0".to_string(),
+            StartPoint::StreamId { value } => value,
+            StartPoint::Timestamp { timestamp_ms } => format!("{timestamp_ms}-0"),
+            _ => "$".to_string(),
+        };
+
+        let (tx, rx) = mpsc::channel(256);
+        let cancel = CancellationToken::new();
+        let cancel_clone = cancel.clone();
+        let core = self.core.clone();
+        let stream = source.as_str().to_string();
+
+        tokio::spawn(async move {
+            loop {
+                if cancel_clone.is_cancelled() {
+                    let _ = tx
+                        .send(TailEvent::Ended {
+                            reason: "Cancelled".into(),
+                        })
+                        .await;
+                    break;
+                }
+                let mut cmd = redis::cmd("XREAD");
+                cmd.arg("COUNT")
+                    .arg(100)
+                    .arg("BLOCK")
+                    .arg(500)
+                    .arg("STREAMS")
+                    .arg(&stream)
+                    .arg(&last_id);
+
+                tokio::select! {
+                    _ = cancel_clone.cancelled() => {
+                        let _ = tx.send(TailEvent::Ended { reason: "Cancelled".into() }).await;
+                        break;
+                    }
+                    res = core.query_value(&cmd) => {
+                        match res {
+                            Ok(val) => {
+                                let msgs = parse_xread_response(&val);
+                                if let Some(last) = msgs.last().and_then(|m| m.id.as_ref()) {
+                                    last_id = last.clone();
+                                }
+                                let filtered: Vec<Message> = msgs.into_iter().filter(|m| compiled.matches(m)).collect();
+                                if !filtered.is_empty() && tx.send(TailEvent::Messages { messages: filtered, dropped: 0 }).await.is_err() {
+                                    break;
+                                }
+                            }
+                            Err(e) => {
+                                let _ = tx.send(TailEvent::Warning { message: e.message }).await;
+                                tokio::time::sleep(Duration::from_millis(500)).await;
+                            }
+                        }
+                    }
+                }
+            }
+        });
+
+        Ok(TailHandle { rx, cancel })
+    }
+}
+
+#[async_trait]
+impl FailureStore for RedisStreamsConnector {
+    async fn list_failure_stores(&self) -> connector_sdk::Result<Vec<FailureStoreInfo>> {
+        Ok(self
+            .failure_mappings
+            .iter()
+            .map(|m| FailureStoreInfo {
+                id: ResourceId::new(&m.source),
+                name: m.source.clone(),
+                target_resource: Some(ResourceId::new(&m.target)),
+                native: false,
+                count: None,
+            })
+            .collect())
+    }
+
+    async fn list_failed(
+        &self,
+        store: &ResourceId,
+        page: PageRequest,
+    ) -> connector_sdk::Result<FailedPage> {
+        let p = self
+            .browse(
+                store,
+                BrowseQuery {
+                    page,
+                    start: None,
+                    partition: None,
+                },
+            )
+            .await?;
+        let items = p
+            .items
+            .into_iter()
+            .map(|m| FailedItem {
+                reference: MessageRef {
+                    id: m.id.clone().unwrap_or_default(),
+                    position: m.position.clone(),
+                    receipt: None,
+                },
+                message: m,
+                reason: None,
+                error_detail: None,
+                attempts: None,
+                original_resource: None,
+                metadata: BTreeMap::new(),
+            })
+            .collect();
+        Ok(Page {
+            items,
+            next_cursor: p.next_cursor,
+        })
+    }
+
+    async fn retry(
+        &self,
+        store: &ResourceId,
+        items: &[MessageRef],
+        options: RetryOptions,
+    ) -> connector_sdk::Result<Vec<ItemResult>> {
+        let target = options
+            .target_override
+            .or_else(|| {
+                self.failure_mappings
+                    .iter()
+                    .find(|m| m.source == store.as_str())
+                    .map(|m| ResourceId::new(&m.target))
+            })
+            .ok_or_else(|| {
+                ConnectorError::new(
+                    ConnectorErrorKind::InvalidRequest,
+                    "No target stream mapped",
+                )
+            })?;
+        let page = self
+            .list_failed(
+                store,
+                PageRequest {
+                    limit: 200,
+                    cursor: None,
+                },
+            )
+            .await?;
+        let mut results = Vec::new();
+        for item_ref in items {
+            if let Some(found) = page.items.iter().find(|f| f.reference.id == item_ref.id) {
+                match self
+                    .publish(
+                        &target,
+                        NewMessage {
+                            key: found.message.key.clone(),
+                            headers: found.message.headers.clone(),
+                            payload: found.message.payload.clone(),
+                            attributes: BTreeMap::new(),
+                        },
+                    )
+                    .await
+                {
+                    Ok(_) => {
+                        if options.delete_source {
+                            let mut cmd = redis::cmd("XDEL");
+                            cmd.arg(store.as_str()).arg(&item_ref.id);
+                            let _ = self.core.query_value(&cmd).await;
+                        }
+                        results.push(ItemResult {
+                            reference: item_ref.clone(),
+                            outcome: ItemOutcome::Ok,
+                        });
+                    }
+                    Err(e) => results.push(ItemResult {
+                        reference: item_ref.clone(),
+                        outcome: ItemOutcome::Failed { error: e.message },
+                    }),
+                }
+            }
+        }
+        Ok(results)
+    }
+}
+
+#[async_trait]
+impl TopologyProvider for RedisStreamsConnector {
+    async fn topology(&self) -> connector_sdk::Result<Topology> {
+        self.core.discover_topology().await
+    }
+}
+
+fn parse_xread_response(val: &Value) -> Vec<Message> {
+    if let Value::Array(streams) = val {
+        if let Some(Value::Array(pair)) = streams.first() {
+            if pair.len() == 2 {
+                return parse_stream_entries(&pair[1]);
+            }
+        }
+    }
+    Vec::new()
+}
+
+fn parse_stream_entries(val: &Value) -> Vec<Message> {
+    let mut out = Vec::new();
+    let Value::Array(entries) = val else {
+        return out;
+    };
+    for entry in entries {
+        let Value::Array(parts) = entry else {
+            continue;
+        };
+        if parts.len() != 2 {
+            continue;
+        }
+        let id = value_to_string(&parts[0]).unwrap_or_default();
+        let ts = id
+            .split('-')
+            .next()
+            .and_then(|s| s.parse::<i64>().ok());
+        let mut headers = Vec::new();
+        let mut payload = Vec::new();
+        let mut key = None;
+
+        if let Value::Array(kvs) = &parts[1] {
+            for pair in kvs.chunks(2) {
+                if pair.len() != 2 {
+                    continue;
+                }
+                let k = value_to_string(&pair[0]).unwrap_or_default();
+                let v_bytes = match &pair[1] {
+                    Value::BulkString(b) => b.clone(),
+                    other => value_to_string(other).unwrap_or_default().into_bytes(),
+                };
+                if k == "payload" && payload.is_empty() {
+                    payload = v_bytes;
+                } else if k == "key" && key.is_none() {
+                    key = Some(v_bytes);
+                } else {
+                    headers.push(Header {
+                        key: k,
+                        value: v_bytes,
+                    });
+                }
+            }
+        }
+        if payload.is_empty() && !headers.is_empty() {
+            let obj: BTreeMap<String, String> = headers
+                .iter()
+                .map(|h| (h.key.clone(), String::from_utf8_lossy(&h.value).to_string()))
+                .collect();
+            payload = serde_json::to_vec(&obj).unwrap_or_default();
+        }
+        out.push(Message {
+            id: Some(id.clone()),
+            key,
+            headers,
+            payload,
+            timestamp: ts,
+            position: Some(MessagePosition::RedisStream { id }),
+            metadata: BTreeMap::new(),
+        });
+    }
+    out
+}
