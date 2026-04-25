@@ -181,6 +181,69 @@ impl Connector for NatsConnector {
         })
     }
 
+    async fn overview(&self) -> connector_sdk::Result<connector_sdk::OverviewData> {
+        use connector_sdk::{OverviewData, OverviewStat};
+        let mut stats = vec![OverviewStat {
+            label: "Configured Servers".into(),
+            value: self.urls.len().to_string(),
+            tone: Some("info".into()),
+        }];
+        if let Some(ref mon) = self.monitoring_url {
+            let base = mon.trim_end_matches('/');
+            let http = reqwest::Client::builder()
+                .timeout(Duration::from_secs(5))
+                .build()
+                .unwrap_or_default();
+            if let Ok(resp) = http.get(format!("{base}/varz")).send().await {
+                if let Ok(v) = resp.json::<serde_json::Value>().await {
+                    if let Some(ver) = v.get("version").and_then(|x| x.as_str()) {
+                        stats.push(OverviewStat {
+                            label: "NATS Version".into(),
+                            value: ver.to_string(),
+                            tone: None,
+                        });
+                    }
+                    if let Some(up) = v.get("uptime").and_then(|x| x.as_str()) {
+                        stats.push(OverviewStat {
+                            label: "Uptime".into(),
+                            value: up.to_string(),
+                            tone: None,
+                        });
+                    }
+                    if let Some(conns) = v.get("connections").and_then(|x| x.as_u64()) {
+                        stats.push(OverviewStat {
+                            label: "Connections".into(),
+                            value: conns.to_string(),
+                            tone: None,
+                        });
+                    }
+                }
+            }
+            if let Ok(resp) = http.get(format!("{base}/jsz")).send().await {
+                if let Ok(j) = resp.json::<serde_json::Value>().await {
+                    if let Some(streams) = j.get("streams").and_then(|x| x.as_u64()) {
+                        stats.push(OverviewStat {
+                            label: "JetStream Streams".into(),
+                            value: streams.to_string(),
+                            tone: None,
+                        });
+                    }
+                    if let Some(consumers) = j.get("consumers").and_then(|x| x.as_u64()) {
+                        stats.push(OverviewStat {
+                            label: "JetStream Consumers".into(),
+                            value: consumers.to_string(),
+                            tone: None,
+                        });
+                    }
+                }
+            }
+        }
+        Ok(OverviewData {
+            stats,
+            tables: vec![],
+        })
+    }
+
     async fn disconnect(&self) -> connector_sdk::Result<()> {
         let _ = self.client.flush().await;
         Ok(())

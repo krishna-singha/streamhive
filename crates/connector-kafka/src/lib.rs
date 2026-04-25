@@ -321,10 +321,15 @@ impl Connector for KafkaConnector {
 
     async fn overview(&self) -> connector_sdk::Result<OverviewData> {
         let consumer = self.standalone_consumer()?;
-        let (mut stats, tables, first_broker_id) = tokio::task::spawn_blocking(move || {
+        let (mut stats, mut tables, first_broker_id) = tokio::task::spawn_blocking(move || {
             let meta = consumer
                 .fetch_metadata(None, OP_TIMEOUT)
                 .map_err(|e| ConnectorError::new(ConnectorErrorKind::Connection, e.to_string()))?;
+
+            let group_count = consumer
+                .fetch_group_list(None, OP_TIMEOUT)
+                .map(|g| g.groups().len())
+                .unwrap_or(0);
 
             let broker_count = meta.brokers().len();
             let first_broker_id = meta.brokers().first().map(|b| b.id());
@@ -335,6 +340,7 @@ impl Connector for KafkaConnector {
             let mut total_replicas = 0usize;
             let mut in_sync_replicas = 0usize;
             let mut user_topics = 0usize;
+            let mut topic_rows: Vec<(usize, Vec<String>)> = Vec::new();
 
             let mut leaders_per_broker: BTreeMap<i32, usize> = BTreeMap::new();
             let mut replicas_per_broker: BTreeMap<i32, usize> = BTreeMap::new();
@@ -344,9 +350,12 @@ impl Connector for KafkaConnector {
             }
 
             for t in meta.topics() {
-                if !t.name().starts_with("__") {
+                let is_internal = t.name().starts_with("__");
+                if !is_internal {
                     user_topics += 1;
                 }
+                let mut t_urp = 0usize;
+                let mut rf = 0usize;
                 for p in t.partitions() {
                     total_partitions += 1;
                     if p.leader() >= 0 {
@@ -354,18 +363,36 @@ impl Connector for KafkaConnector {
                         *leaders_per_broker.entry(p.leader()).or_insert(0) += 1;
                     }
                     let reps = p.replicas().len();
+                    rf = rf.max(reps);
                     let isr = p.isr().len();
                     total_replicas += reps;
                     in_sync_replicas += isr;
                     if isr < reps {
                         urp += 1;
+                        t_urp += 1;
                     }
                     for &r in p.replicas() {
                         *replicas_per_broker.entry(r).or_insert(0) += 1;
                     }
                 }
+                if !is_internal {
+                    topic_rows.push((
+                        t.partitions().len(),
+                        vec![
+                            t.name().to_string(),
+                            t.partitions().len().to_string(),
+                            rf.to_string(),
+                            t_urp.to_string(),
+                        ],
+                    ));
+                }
             }
 
+            topic_rows.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1[0].cmp(&b.1[0])));
+            let top_topics: Vec<Vec<String>> =
+                topic_rows.into_iter().take(10).map(|(_, r)| r).collect();
+
+            let offline_partitions = total_partitions.saturating_sub(online_partitions);
             let out_of_sync = total_replicas.saturating_sub(in_sync_replicas);
             let avg_leaders = if broker_count > 0 {
                 online_partitions as f64 / broker_count as f64
@@ -395,9 +422,19 @@ impl Connector for KafkaConnector {
                     tone: None,
                 },
                 OverviewStat {
+                    label: "Consumer Groups".into(),
+                    value: group_count.to_string(),
+                    tone: None,
+                },
+                OverviewStat {
                     label: "Partitions Online".into(),
                     value: format!("{online_partitions} of {total_partitions}"),
-                    tone: Some(if online_partitions == total_partitions { "ok" } else { "warn" }.into()),
+                    tone: Some(if offline_partitions == 0 { "ok" } else { "warn" }.into()),
+                },
+                OverviewStat {
+                    label: "Offline Partitions".into(),
+                    value: offline_partitions.to_string(),
+                    tone: Some(if offline_partitions == 0 { "ok" } else { "error" }.into()),
                 },
                 OverviewStat {
                     label: "URP".into(),
@@ -442,23 +479,33 @@ impl Connector for KafkaConnector {
             }
             rows.sort_by(|a, b| a[0].cmp(&b[0]));
 
-            Ok::<_, ConnectorError>((
-                stats,
-                vec![OverviewTable {
-                    title: "Brokers".into(),
+            let mut tables = vec![OverviewTable {
+                title: "Brokers".into(),
+                columns: vec![
+                    "Broker ID".into(),
+                    "Host".into(),
+                    "Port".into(),
+                    "Leaders".into(),
+                    "Leader Skew".into(),
+                    "Online Partitions".into(),
+                    "Partitions Skew".into(),
+                ],
+                rows,
+            }];
+            if !top_topics.is_empty() {
+                tables.push(OverviewTable {
+                    title: "Top Topics (by Partitions)".into(),
                     columns: vec![
-                        "Broker ID".into(),
-                        "Host".into(),
-                        "Port".into(),
-                        "Leaders".into(),
-                        "Leader Skew".into(),
-                        "Online Partitions".into(),
-                        "Partitions Skew".into(),
+                        "Topic".into(),
+                        "Partitions".into(),
+                        "Replication".into(),
+                        "URP".into(),
                     ],
-                    rows,
-                }],
-                first_broker_id,
-            ))
+                    rows: top_topics,
+                });
+            }
+
+            Ok::<_, ConnectorError>((stats, tables, first_broker_id))
         })
         .await
         .map_err(|e| ConnectorError::new(ConnectorErrorKind::Other, e.to_string()))??;
@@ -486,10 +533,41 @@ impl Connector for KafkaConnector {
                             },
                         );
                     }
+                    if let Some(rf) = cfg_res
+                        .get("default.replication.factor")
+                        .and_then(|e| e.value.clone())
+                    {
+                        stats.push(OverviewStat {
+                            label: "Default Replication".into(),
+                            value: rf,
+                            tone: None,
+                        });
+                    }
+                    if let Some(min_isr) = cfg_res
+                        .get("min.insync.replicas")
+                        .and_then(|e| e.value.clone())
+                    {
+                        stats.push(OverviewStat {
+                            label: "Min ISR".into(),
+                            value: min_isr,
+                            tone: None,
+                        });
+                    }
+                    if let Some(ret_h) = cfg_res
+                        .get("log.retention.hours")
+                        .and_then(|e| e.value.clone())
+                    {
+                        stats.push(OverviewStat {
+                            label: "Log Retention".into(),
+                            value: format!("{ret_h}h"),
+                            tone: None,
+                        });
+                    }
                 }
             }
         }
 
+        let _ = &mut tables;
         Ok(OverviewData { stats, tables })
     }
 
