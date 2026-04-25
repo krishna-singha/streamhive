@@ -5,7 +5,7 @@ use crate::{
 use connector_sdk::{
     BrowseMode, BrowseQuery, CapabilitySet, ConnectionInfo, ConnectorConfig, ConnectorError,
     ConnectorErrorKind, ConnectorMetadata, CreateResource, FailedPage, FailureStoreInfo,
-    ItemResult, MessagePage, MessageRef, NewMessage, PageRequest, PublishResult, Resource,
+    ItemResult, MessagePage, MessageRef, NewMessage, OverviewData, PageRequest, PublishResult, Resource,
     ResourceDetails, ResourceId, ResourcePage, RetryOptions, TailEvent, TailMode, TailOptions,
     Topology, UpdateResource,
 };
@@ -515,6 +515,15 @@ pub async fn retry_failed_items(
         .as_failure_store()
         .ok_or_else(|| ConnectorError::unsupported("failure_store"))?;
     fs.retry(&store, &items, options).await
+}
+
+#[tauri::command]
+pub async fn get_overview(
+    state: State<'_, AppState>,
+    connection_id: String,
+) -> connector_sdk::Result<OverviewData> {
+    let session = state.get_session(&connection_id)?;
+    with_timeout(REQUEST_TIMEOUT, session.connector.overview()).await
 }
 
 #[tauri::command]

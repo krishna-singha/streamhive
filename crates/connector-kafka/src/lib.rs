@@ -5,7 +5,7 @@ use connector_sdk::{
     ConnectorError, ConnectorErrorKind, ConnectorFactory, ConnectorMetadata, CreateResource,
     FailedItem, FailedPage, FailureMapping, FailureStore, FailureStoreInfo, FieldKind,
     FilterCapability, Header, Health, ItemOutcome, ItemResult, Message, MessagePage,
-    MessagePosition, MessageRef, NewMessage, NodeRole, Page, PageRequest, PublishResult,
+    MessagePosition, MessageRef, NewMessage, NodeRole, OverviewData, OverviewStat, OverviewTable, Page, PageRequest, PublishResult,
     Publisher, Resource, ResourceCreate, ResourceDelete, ResourceDetails, ResourceDiscovery,
     ResourceId, ResourceKind, ResourcePage, RetryOptions, Secrets, StartPoint, StartPointKind,
     TailCapability, TailEvent, TailHandle, TailMode, TailOptions, Tailer, Topology, TopologyNode,
@@ -317,6 +317,143 @@ impl Connector for KafkaConnector {
                 ("topics".into(), serde_json::json!(meta.topics().len())),
             ]),
         })
+    }
+
+    async fn overview(&self) -> connector_sdk::Result<OverviewData> {
+        let consumer = self.standalone_consumer()?;
+        tokio::task::spawn_blocking(move || {
+            let meta = consumer
+                .fetch_metadata(None, OP_TIMEOUT)
+                .map_err(|e| ConnectorError::new(ConnectorErrorKind::Connection, e.to_string()))?;
+
+            let broker_count = meta.brokers().len();
+            let mut total_partitions = 0usize;
+            let mut online_partitions = 0usize;
+            let mut urp = 0usize;
+            let mut total_replicas = 0usize;
+            let mut in_sync_replicas = 0usize;
+            let mut user_topics = 0usize;
+
+            let mut leaders_per_broker: BTreeMap<i32, usize> = BTreeMap::new();
+            let mut replicas_per_broker: BTreeMap<i32, usize> = BTreeMap::new();
+            for b in meta.brokers() {
+                leaders_per_broker.insert(b.id(), 0);
+                replicas_per_broker.insert(b.id(), 0);
+            }
+
+            for t in meta.topics() {
+                if !t.name().starts_with("__") {
+                    user_topics += 1;
+                }
+                for p in t.partitions() {
+                    total_partitions += 1;
+                    if p.leader() >= 0 {
+                        online_partitions += 1;
+                        *leaders_per_broker.entry(p.leader()).or_insert(0) += 1;
+                    }
+                    let reps = p.replicas().len();
+                    let isr = p.isr().len();
+                    total_replicas += reps;
+                    in_sync_replicas += isr;
+                    if isr < reps {
+                        urp += 1;
+                    }
+                    for &r in p.replicas() {
+                        *replicas_per_broker.entry(r).or_insert(0) += 1;
+                    }
+                }
+            }
+
+            let out_of_sync = total_replicas.saturating_sub(in_sync_replicas);
+            let avg_leaders = if broker_count > 0 {
+                online_partitions as f64 / broker_count as f64
+            } else {
+                0.0
+            };
+            let avg_parts = if broker_count > 0 {
+                total_replicas as f64 / broker_count as f64
+            } else {
+                0.0
+            };
+
+            let stats = vec![
+                OverviewStat {
+                    label: "Broker Count".into(),
+                    value: broker_count.to_string(),
+                    tone: Some("info".into()),
+                },
+                OverviewStat {
+                    label: "Topics".into(),
+                    value: user_topics.to_string(),
+                    tone: None,
+                },
+                OverviewStat {
+                    label: "Partitions Online".into(),
+                    value: format!("{online_partitions} of {total_partitions}"),
+                    tone: Some(if online_partitions == total_partitions { "ok" } else { "warn" }.into()),
+                },
+                OverviewStat {
+                    label: "URP".into(),
+                    value: urp.to_string(),
+                    tone: Some(if urp == 0 { "ok" } else { "warn" }.into()),
+                },
+                OverviewStat {
+                    label: "In Sync Replicas".into(),
+                    value: format!("{in_sync_replicas} of {total_replicas}"),
+                    tone: Some(if out_of_sync == 0 { "ok" } else { "warn" }.into()),
+                },
+                OverviewStat {
+                    label: "Out Of Sync Replicas".into(),
+                    value: out_of_sync.to_string(),
+                    tone: Some(if out_of_sync == 0 { "ok" } else { "error" }.into()),
+                },
+            ];
+
+            let mut rows = Vec::new();
+            for b in meta.brokers() {
+                let leaders = *leaders_per_broker.get(&b.id()).unwrap_or(&0);
+                let parts = *replicas_per_broker.get(&b.id()).unwrap_or(&0);
+                let leader_skew = if avg_leaders > 0.0 {
+                    format!("{:+.2}%", ((leaders as f64 - avg_leaders) / avg_leaders) * 100.0)
+                } else {
+                    "—".into()
+                };
+                let part_skew = if avg_parts > 0.0 {
+                    format!("{:+.2}%", ((parts as f64 - avg_parts) / avg_parts) * 100.0)
+                } else {
+                    "—".into()
+                };
+                rows.push(vec![
+                    b.id().to_string(),
+                    b.host().to_string(),
+                    b.port().to_string(),
+                    leaders.to_string(),
+                    leader_skew,
+                    parts.to_string(),
+                    part_skew,
+                ]);
+            }
+            rows.sort_by(|a, b| a[0].cmp(&b[0]));
+
+            Ok(OverviewData {
+                stats,
+                tables: vec![OverviewTable {
+                    title: "Brokers".into(),
+                    columns: vec![
+                        "Broker ID".into(),
+                        "Host".into(),
+                        "Port".into(),
+                        "Leaders".into(),
+                        "Leader Skew".into(),
+                        "Replicas".into(),
+                        "Partitions Skew".into(),
+                    ],
+                    rows,
+                }],
+            })
+        })
+        .await
+        .map_err(|e| ConnectorError::new(ConnectorErrorKind::Other, e.to_string()))?
     }
 
     async fn disconnect(&self) -> connector_sdk::Result<()> {

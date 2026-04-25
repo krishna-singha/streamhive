@@ -188,6 +188,9 @@ export const api = {
       },
     }),
 
+  getOverview: (connectionId: string) =>
+    invoke<import("../types/streamhive").OverviewData>("get_overview", { connectionId }),
+
   getTopology: (connectionId: string) =>
     invoke<Topology>("get_topology", { connectionId }),
 

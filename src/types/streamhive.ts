@@ -165,6 +165,23 @@ export interface ConnectionInfo {
   details: Record<string, unknown>;
 }
 
+export interface OverviewStat {
+  label: string;
+  value: string;
+  tone?: "ok" | "warn" | "error" | "info" | null;
+}
+
+export interface OverviewTable {
+  title: string;
+  columns: string[];
+  rows: string[][];
+}
+
+export interface OverviewData {
+  stats: OverviewStat[];
+  tables: OverviewTable[];
+}
+
 export type ResourceKind =
   | "topic"
   | "partition"

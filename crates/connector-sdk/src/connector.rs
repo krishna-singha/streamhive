@@ -72,6 +72,29 @@ pub struct ConnectionInfo {
     pub details: Metadata,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct OverviewStat {
+    pub label: String,
+    pub value: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub tone: Option<String>, // "ok" | "warn" | "error" | "info"
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct OverviewTable {
+    pub title: String,
+    pub columns: Vec<String>,
+    pub rows: Vec<Vec<String>>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct OverviewData {
+    #[serde(default)]
+    pub stats: Vec<OverviewStat>,
+    #[serde(default)]
+    pub tables: Vec<OverviewTable>,
+}
+
 #[async_trait]
 pub trait ConnectorFactory: Send + Sync {
     fn kind(&self) -> &'static str;
@@ -94,6 +117,37 @@ pub trait Connector: Send + Sync {
     fn capabilities(&self) -> CapabilitySet;
 
     async fn test(&self) -> Result<ConnectionInfo>;
+
+    async fn overview(&self) -> Result<OverviewData> {
+        let info = self.test().await?;
+        let mut stats = vec![OverviewStat {
+            label: "Status".into(),
+            value: info.status,
+            tone: Some("ok".into()),
+        }];
+        if let Some(v) = info.version {
+            stats.push(OverviewStat {
+                label: "Version".into(),
+                value: v,
+                tone: None,
+            });
+        }
+        for (k, v) in info.details {
+            let val = match v {
+                serde_json::Value::String(s) => s,
+                other => other.to_string(),
+            };
+            stats.push(OverviewStat {
+                label: k,
+                value: val,
+                tone: None,
+            });
+        }
+        Ok(OverviewData {
+            stats,
+            tables: vec![],
+        })
+    }
 
     async fn disconnect(&self) -> Result<()>;
 
