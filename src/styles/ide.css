@@ -238,6 +238,17 @@ textarea {
   overflow: hidden;
 }
 
+.tab-scroll {
+  flex: 1;
+  min-height: 0;
+  overflow-y: auto;
+  padding: 16px;
+}
+
+.tab-scroll > * + * {
+  margin-top: 14px;
+}
+
 .statusbar {
   grid-area: statusbar;
   background: #0c0e13;

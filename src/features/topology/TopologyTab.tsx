@@ -34,7 +34,7 @@ export function TopologyTab({ session }: { session: ConnectedSessionInfo }) {
   }
 
   return (
-    <div style={{ padding: 16, overflowY: "auto", display: "flex", flexDirection: "column", gap: 14 }}>
+    <div className="tab-scroll">
       <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center" }}>
         <div>
           <span style={{ fontSize: 15, fontWeight: 600 }}>

@@ -47,7 +47,7 @@ export function OverviewTab({ session }: { session: ConnectedSessionInfo }) {
   };
 
   return (
-    <div style={{ padding: 16, overflowY: "auto", display: "flex", flexDirection: "column", gap: 14 }}>
+    <div className="tab-scroll">
       <div className="card" style={{ display: "flex", justifyContent: "space-between", alignItems: "center" }}>
         <div>
           <div style={{ fontSize: 16, fontWeight: 600 }}>{session.metadata.display_name}</div>
