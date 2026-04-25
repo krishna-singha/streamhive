@@ -35,6 +35,7 @@ export function ConnectionModal() {
   const [readOnly, setReadOnly] = useState(false);
   const [allowSideEffectReads, setAllowSideEffectReads] = useState(false);
   const [config, setConfig] = useState<Record<string, unknown>>({});
+  const [stringListText, setStringListText] = useState<Record<string, string>>({});
   const [secrets, setSecrets] = useState<Record<string, string>>({});
   const [failureMappings, setFailureMappings] = useState<FailureMapping[]>([]);
   const [existingFile, setExistingFile] = useState<ConnectionFile | null>(null);
@@ -270,9 +271,11 @@ export function ConnectionModal() {
               );
             }
             if (field.kind === "string_list") {
-              const rawVal = Array.isArray(config[field.key])
-                ? (config[field.key] as string[]).join(", ")
-                : String(config[field.key] ?? "");
+              const rawVal =
+                stringListText[field.key] ??
+                (Array.isArray(config[field.key])
+                  ? (config[field.key] as string[]).join(", ")
+                  : String(config[field.key] ?? ""));
               return (
                 <label key={field.key}>
                   <div style={{ fontSize: 11, color: "var(--text-muted)", marginBottom: 3 }}>
@@ -283,15 +286,17 @@ export function ConnectionModal() {
                     style={{ width: "100%" }}
                     placeholder={field.placeholder ?? ""}
                     value={rawVal}
-                    onChange={(e) =>
+                    onChange={(e) => {
+                      const text = e.target.value;
+                      setStringListText((prev) => ({ ...prev, [field.key]: text }));
                       setConfig((c) => ({
                         ...c,
-                        [field.key]: e.target.value
+                        [field.key]: text
                           .split(",")
                           .map((s) => s.trim())
                           .filter(Boolean),
-                      }))
-                    }
+                      }));
+                    }}
                   />
                 </label>
               );
