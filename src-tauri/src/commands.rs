@@ -238,6 +238,10 @@ pub async fn connect_connection(
         failure_mappings: conn_file.failure_mappings.clone(),
     };
     let connector = with_timeout(CONNECT_TIMEOUT, factory.connect(&config, &secrets)).await?;
+    if let Err(err) = with_timeout(CONNECT_TIMEOUT, connector.test()).await {
+        let _ = connector.disconnect().await;
+        return Err(err);
+    }
     let metadata = connector.metadata();
     let capabilities = connector.capabilities();
     let session = Arc::new(ConnectedSession {
