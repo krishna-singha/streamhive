@@ -12,7 +12,7 @@ use connector_sdk::{
     TopologyKind, TopologyProvider,
 };
 use rdkafka::{
-    admin::{AdminClient, AdminOptions, NewTopic, TopicReplication},
+    admin::{AdminClient, AdminOptions, NewTopic, ResourceSpecifier, TopicReplication},
     client::DefaultClientContext,
     config::ClientConfig,
     consumer::{BaseConsumer, Consumer, StreamConsumer},
@@ -321,12 +321,14 @@ impl Connector for KafkaConnector {
 
     async fn overview(&self) -> connector_sdk::Result<OverviewData> {
         let consumer = self.standalone_consumer()?;
-        tokio::task::spawn_blocking(move || {
+        let (mut stats, tables, first_broker_id) = tokio::task::spawn_blocking(move || {
             let meta = consumer
                 .fetch_metadata(None, OP_TIMEOUT)
                 .map_err(|e| ConnectorError::new(ConnectorErrorKind::Connection, e.to_string()))?;
 
             let broker_count = meta.brokers().len();
+            let first_broker_id = meta.brokers().first().map(|b| b.id());
+            let orig_id = meta.orig_broker_id();
             let mut total_partitions = 0usize;
             let mut online_partitions = 0usize;
             let mut urp = 0usize;
@@ -383,6 +385,11 @@ impl Connector for KafkaConnector {
                     tone: Some("info".into()),
                 },
                 OverviewStat {
+                    label: "Connected Broker".into(),
+                    value: orig_id.to_string(),
+                    tone: None,
+                },
+                OverviewStat {
                     label: "Topics".into(),
                     value: user_topics.to_string(),
                     tone: None,
@@ -435,9 +442,9 @@ impl Connector for KafkaConnector {
             }
             rows.sort_by(|a, b| a[0].cmp(&b[0]));
 
-            Ok(OverviewData {
+            Ok::<_, ConnectorError>((
                 stats,
-                tables: vec![OverviewTable {
+                vec![OverviewTable {
                     title: "Brokers".into(),
                     columns: vec![
                         "Broker ID".into(),
@@ -445,15 +452,45 @@ impl Connector for KafkaConnector {
                         "Port".into(),
                         "Leaders".into(),
                         "Leader Skew".into(),
-                        "Replicas".into(),
+                        "Online Partitions".into(),
                         "Partitions Skew".into(),
                     ],
                     rows,
                 }],
-            })
+                first_broker_id,
+            ))
         })
         .await
-        .map_err(|e| ConnectorError::new(ConnectorErrorKind::Other, e.to_string()))?
+        .map_err(|e| ConnectorError::new(ConnectorErrorKind::Other, e.to_string()))??;
+
+        if let Some(bid) = first_broker_id {
+            if let Ok(cfgs) = self
+                .admin
+                .describe_configs(
+                    &[ResourceSpecifier::Broker(bid)],
+                    &AdminOptions::new().request_timeout(Some(OP_TIMEOUT)),
+                )
+                .await
+            {
+                if let Some(Ok(cfg_res)) = cfgs.into_iter().next() {
+                    if let Some(ver) = cfg_res
+                        .get("inter.broker.protocol.version")
+                        .and_then(|e| e.value.clone())
+                    {
+                        stats.insert(
+                            2,
+                            OverviewStat {
+                                label: "Protocol Version".into(),
+                                value: ver,
+                                tone: Some("info".into()),
+                            },
+                        );
+                    }
+                }
+            }
+        }
+
+        Ok(OverviewData { stats, tables })
     }
 
     async fn disconnect(&self) -> connector_sdk::Result<()> {

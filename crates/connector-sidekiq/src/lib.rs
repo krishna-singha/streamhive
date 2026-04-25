@@ -124,6 +124,10 @@ impl Connector for SidekiqConnector {
         })
     }
 
+    async fn overview(&self) -> connector_sdk::Result<connector_sdk::OverviewData> {
+        self.core.info_overview(vec![]).await
+    }
+
     async fn disconnect(&self) -> connector_sdk::Result<()> {
         Ok(())
     }

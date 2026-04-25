@@ -326,6 +326,72 @@ impl Connector for RabbitMqConnector {
         })
     }
 
+    async fn overview(&self) -> connector_sdk::Result<connector_sdk::OverviewData> {
+        use connector_sdk::{OverviewData, OverviewStat, OverviewTable};
+        let mut stats = vec![OverviewStat {
+            label: "Virtual Host".into(),
+            value: self.vhost.clone(),
+            tone: Some("info".into()),
+        }];
+        let mut tables = Vec::new();
+
+        if self.management_url.is_some() {
+            let enc_vhost = urlencoding::encode(&self.vhost);
+            if let Ok(queues) = self
+                .mgmt_get::<Vec<MgmtQueue>>(&format!("/api/queues/{enc_vhost}"))
+                .await
+            {
+                let total_msgs: u64 = queues.iter().map(|q| q.messages).sum();
+                let total_consumers: u64 = queues.iter().map(|q| q.consumers).sum();
+                stats.push(OverviewStat {
+                    label: "Queues".into(),
+                    value: queues.len().to_string(),
+                    tone: None,
+                });
+                stats.push(OverviewStat {
+                    label: "Messages Ready/Total".into(),
+                    value: total_msgs.to_string(),
+                    tone: None,
+                });
+                stats.push(OverviewStat {
+                    label: "Consumers".into(),
+                    value: total_consumers.to_string(),
+                    tone: None,
+                });
+            }
+            if let Ok(nodes) = self.mgmt_get::<Vec<MgmtNode>>("/api/nodes").await {
+                let running = nodes.iter().filter(|n| n.running).count();
+                stats.push(OverviewStat {
+                    label: "Cluster Nodes".into(),
+                    value: format!("{running} of {}", nodes.len()),
+                    tone: Some(if running == nodes.len() { "ok" } else { "warn" }.into()),
+                });
+                tables.push(OverviewTable {
+                    title: "RabbitMQ Nodes".into(),
+                    columns: vec![
+                        "Node".into(),
+                        "Running".into(),
+                        "Memory (MiB)".into(),
+                        "Uptime (s)".into(),
+                    ],
+                    rows: nodes
+                        .into_iter()
+                        .map(|n| {
+                            vec![
+                                n.name,
+                                if n.running { "yes" } else { "no" }.into(),
+                                format!("{:.1}", n.mem_used as f64 / (1024.0 * 1024.0)),
+                                (n.uptime / 1000).to_string(),
+                            ]
+                        })
+                        .collect(),
+                });
+            }
+        }
+
+        Ok(OverviewData { stats, tables })
+    }
+
     async fn disconnect(&self) -> connector_sdk::Result<()> {
         if let Some(conn) = self.conn.write().await.take() {
             let _ = conn.close(200, "disconnect").await;

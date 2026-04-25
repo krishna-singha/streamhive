@@ -1,6 +1,6 @@
 use connector_sdk::{
     ConfigField, ConnectorConfig, ConnectorError, ConnectorErrorKind, FieldKind, Health, NodeRole,
-    Result, Secrets, Topology, TopologyKind, TopologyNode,
+    OverviewData, OverviewStat, Result, Secrets, Topology, TopologyKind, TopologyNode,
 };
 use redis::{
     aio::ConnectionManager,
@@ -273,6 +273,61 @@ impl RedisCore {
     pub async fn ping(&self) -> Result<String> {
         let val = self.query_value(&redis::cmd("PING")).await?;
         Ok(value_to_string(&val).unwrap_or_else(|| "PONG".into()))
+    }
+
+    pub async fn info_overview(&self, extra_stats: Vec<OverviewStat>) -> Result<OverviewData> {
+        let val = self.query_value(&redis::cmd("INFO")).await?;
+        let raw = value_to_string(&val).unwrap_or_default();
+        let mut parsed = BTreeMap::new();
+        for line in raw.lines() {
+            if let Some((k, v)) = line.split_once(':') {
+                parsed.insert(k.trim().to_string(), v.trim().to_string());
+            }
+        }
+        let mut stats = vec![
+            OverviewStat {
+                label: "Mode".into(),
+                value: format!("{:?}", self.config.mode),
+                tone: Some("info".into()),
+            },
+            OverviewStat {
+                label: "Redis Version".into(),
+                value: parsed
+                    .get("redis_version")
+                    .cloned()
+                    .unwrap_or_else(|| "—".into()),
+                tone: None,
+            },
+            OverviewStat {
+                label: "Uptime".into(),
+                value: parsed
+                    .get("uptime_in_seconds")
+                    .map(|s| format!("{s}s"))
+                    .unwrap_or_else(|| "—".into()),
+                tone: None,
+            },
+            OverviewStat {
+                label: "Connected Clients".into(),
+                value: parsed
+                    .get("connected_clients")
+                    .cloned()
+                    .unwrap_or_else(|| "—".into()),
+                tone: None,
+            },
+            OverviewStat {
+                label: "Used Memory".into(),
+                value: parsed
+                    .get("used_memory_human")
+                    .cloned()
+                    .unwrap_or_else(|| "—".into()),
+                tone: None,
+            },
+        ];
+        stats.extend(extra_stats);
+        Ok(OverviewData {
+            stats,
+            tables: vec![],
+        })
     }
 
     pub async fn scan_keys(&self, pattern: &str, limit: usize) -> Result<Vec<String>> {

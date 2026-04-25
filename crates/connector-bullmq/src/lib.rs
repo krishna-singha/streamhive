@@ -175,6 +175,16 @@ impl Connector for BullMqConnector {
         })
     }
 
+    async fn overview(&self) -> connector_sdk::Result<connector_sdk::OverviewData> {
+        self.core
+            .info_overview(vec![connector_sdk::OverviewStat {
+                label: "BullMQ Prefix".into(),
+                value: self.prefix.clone(),
+                tone: Some("info".into()),
+            }])
+            .await
+    }
+
     async fn disconnect(&self) -> connector_sdk::Result<()> {
         Ok(())
     }
