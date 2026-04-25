@@ -1,0 +1,573 @@
+use async_trait::async_trait;
+use base64::{engine::general_purpose::STANDARD as B64, Engine as _};
+use connector_sdk::{
+    BrowseCapability, BrowseMode, BrowseQuery, Browser, CapabilitySet, CompiledTailFilter,
+    ConfigField, ConfigSchema, ConnectionInfo, Connector, ConnectorConfig, ConnectorError,
+    ConnectorErrorKind, ConnectorFactory, ConnectorMetadata, CreateResource, FieldKind,
+    FilterCapability, Health, Message, MessagePage, MessagePosition, NewMessage, NodeRole, Page,
+    PageRequest, PublishResult, Publisher, Resource, ResourceCreate, ResourceDelete,
+    ResourceDetails, ResourceDiscovery, ResourceId, ResourceKind, ResourcePage, Secrets,
+    StartPointKind, TailCapability, TailEvent, TailHandle, TailMode, TailOptions, Tailer,
+    Topology, TopologyKind, TopologyNode, TopologyProvider,
+};
+use serde::Deserialize;
+use std::{collections::BTreeMap, sync::Arc, time::Duration};
+use tokio::sync::mpsc;
+use tokio_util::sync::CancellationToken;
+
+pub struct PubSubConnectorFactory;
+
+#[async_trait]
+impl ConnectorFactory for PubSubConnectorFactory {
+    fn kind(&self) -> &'static str {
+        "pubsub"
+    }
+
+    fn display_name(&self) -> &'static str {
+        "Google Cloud Pub/Sub"
+    }
+
+    fn config_schema(&self) -> ConfigSchema {
+        ConfigSchema {
+            fields: vec![
+                ConfigField {
+                    key: "project_id".into(),
+                    label: "GCP Project ID".into(),
+                    kind: FieldKind::Text,
+                    required: true,
+                    default_value: Some(serde_json::json!("demo-project")),
+                    placeholder: Some("my-gcp-project".into()),
+                    options: vec![],
+                    help: None,
+                },
+                ConfigField {
+                    key: "emulator_url".into(),
+                    label: "Emulator URL (optional)".into(),
+                    kind: FieldKind::Text,
+                    required: false,
+                    default_value: None,
+                    placeholder: Some("http://127.0.0.1:8085".into()),
+                    options: vec![],
+                    help: Some("Leave empty for https://pubsub.googleapis.com".into()),
+                },
+                ConfigField {
+                    key: "access_token".into(),
+                    label: "Bearer Access Token (for real GCP)".into(),
+                    kind: FieldKind::Secret,
+                    required: false,
+                    default_value: None,
+                    placeholder: None,
+                    options: vec![],
+                    help: None,
+                },
+            ],
+        }
+    }
+
+    async fn connect(
+        &self,
+        config: &ConnectorConfig,
+        secrets: &Secrets,
+    ) -> connector_sdk::Result<Arc<dyn Connector>> {
+        let project_id = config
+            .settings
+            .get("project_id")
+            .and_then(|v| v.as_str())
+            .unwrap_or("demo-project")
+            .to_string();
+        let base_url = config
+            .settings
+            .get("emulator_url")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("https://pubsub.googleapis.com")
+            .trim_end_matches('/')
+            .to_string();
+        let token = secrets
+            .get("access_token")
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(String::from);
+
+        Ok(Arc::new(PubSubConnector {
+            project_id,
+            base_url,
+            token,
+            http: reqwest::Client::builder()
+                .timeout(Duration::from_secs(15))
+                .build()
+                .unwrap_or_default(),
+        }))
+    }
+}
+
+#[derive(Clone)]
+pub struct PubSubConnector {
+    project_id: String,
+    base_url: String,
+    token: Option<String>,
+    http: reqwest::Client,
+}
+
+impl PubSubConnector {
+    fn url(&self, path: &str) -> String {
+        format!("{}/v1/{path}", self.base_url)
+    }
+
+    fn apply_auth(&self, req: reqwest::RequestBuilder) -> reqwest::RequestBuilder {
+        if let Some(ref tok) = self.token {
+            req.bearer_auth(tok)
+        } else {
+            req
+        }
+    }
+}
+
+#[derive(Deserialize)]
+struct ListTopicsResp {
+    #[serde(default)]
+    topics: Vec<TopicObj>,
+}
+
+#[derive(Deserialize)]
+struct TopicObj {
+    name: String,
+}
+
+#[derive(Deserialize)]
+struct ListSubsResp {
+    #[serde(default)]
+    subscriptions: Vec<SubObj>,
+}
+
+#[derive(Deserialize)]
+struct SubObj {
+    name: String,
+    #[serde(default)]
+    topic: String,
+}
+
+#[derive(Deserialize)]
+struct PullResp {
+    #[serde(rename = "receivedMessages", default)]
+    received_messages: Vec<ReceivedMsg>,
+}
+
+#[derive(Deserialize)]
+struct ReceivedMsg {
+    #[serde(rename = "ackId")]
+    ack_id: String,
+    message: PubSubMsg,
+}
+
+#[derive(Deserialize)]
+struct PubSubMsg {
+    #[serde(rename = "messageId")]
+    message_id: Option<String>,
+    #[serde(default)]
+    data: String,
+}
+
+#[async_trait]
+impl Connector for PubSubConnector {
+    fn metadata(&self) -> ConnectorMetadata {
+        ConnectorMetadata {
+            kind: "pubsub".into(),
+            display_name: "Google Cloud Pub/Sub".into(),
+            version: None,
+        }
+    }
+
+    fn capabilities(&self) -> CapabilitySet {
+        CapabilitySet {
+            resource_discovery: true,
+            resource_create: true,
+            resource_update: false,
+            resource_delete: true,
+            resource_purge: false,
+            publish: true,
+            browse: Some(BrowseCapability {
+                mode: BrowseMode::ReceiveAffectsDelivery,
+                max_page_size: 100,
+                seek_offset: false,
+                seek_timestamp: false,
+            }),
+            tail: Some(TailCapability {
+                mode: TailMode::TemporaryResource,
+                start_points: vec![StartPointKind::Latest],
+                partitions: false,
+                filters: FilterCapability {
+                    key: false,
+                    headers: false,
+                    payload_text: true,
+                    payload_regex: true,
+                    json_field: false,
+                },
+            }),
+            delivery_control: true,
+            consumer_groups: false,
+            failure_store: false,
+            topology: true,
+            jobs: false,
+        }
+    }
+
+    async fn test(&self) -> connector_sdk::Result<ConnectionInfo> {
+        let _ = self.list_resources(None, PageRequest::default()).await?;
+        Ok(ConnectionInfo {
+            status: "connected".into(),
+            version: None,
+            details: BTreeMap::from([("project_id".into(), serde_json::json!(self.project_id))]),
+        })
+    }
+
+    async fn disconnect(&self) -> connector_sdk::Result<()> {
+        Ok(())
+    }
+
+    fn as_resource_discovery(&self) -> Option<&dyn ResourceDiscovery> {
+        Some(self)
+    }
+    fn as_resource_create(&self) -> Option<&dyn ResourceCreate> {
+        Some(self)
+    }
+    fn as_resource_delete(&self) -> Option<&dyn ResourceDelete> {
+        Some(self)
+    }
+    fn as_publisher(&self) -> Option<&dyn Publisher> {
+        Some(self)
+    }
+    fn as_browser(&self) -> Option<&dyn Browser> {
+        Some(self)
+    }
+    fn as_tailer(&self) -> Option<&dyn Tailer> {
+        Some(self)
+    }
+    fn as_topology_provider(&self) -> Option<&dyn TopologyProvider> {
+        Some(self)
+    }
+}
+
+#[async_trait]
+impl ResourceDiscovery for PubSubConnector {
+    async fn list_resources(
+        &self,
+        _parent: Option<&ResourceId>,
+        _page: PageRequest,
+    ) -> connector_sdk::Result<ResourcePage> {
+        let t_url = self.url(&format!("projects/{}/topics", self.project_id));
+        let t_resp: ListTopicsResp = self
+            .apply_auth(self.http.get(&t_url))
+            .send()
+            .await
+            .map_err(|e| ConnectorError::new(ConnectorErrorKind::Connection, e.to_string()))?
+            .json()
+            .await
+            .map_err(|e| ConnectorError::new(ConnectorErrorKind::Broker, e.to_string()))?;
+
+        let s_url = self.url(&format!("projects/{}/subscriptions", self.project_id));
+        let s_resp: ListSubsResp = self
+            .apply_auth(self.http.get(&s_url))
+            .send()
+            .await
+            .map_err(|e| ConnectorError::new(ConnectorErrorKind::Connection, e.to_string()))?
+            .json()
+            .await
+            .unwrap_or(ListSubsResp {
+                subscriptions: vec![],
+            });
+
+        let mut items: Vec<Resource> = t_resp
+            .topics
+            .into_iter()
+            .map(|t| {
+                let short = t.name.rsplit('/').next().unwrap_or(&t.name).to_string();
+                Resource {
+                    id: ResourceId::new(&t.name),
+                    kind: ResourceKind::Topic,
+                    name: short,
+                    parent: None,
+                    metadata: BTreeMap::new(),
+                }
+            })
+            .collect();
+
+        for s in s_resp.subscriptions {
+            let short = s.name.rsplit('/').next().unwrap_or(&s.name).to_string();
+            items.push(Resource {
+                id: ResourceId::new(&s.name),
+                kind: ResourceKind::Subscription,
+                name: short,
+                parent: Some(ResourceId::new(&s.topic)),
+                metadata: BTreeMap::new(),
+            });
+        }
+
+        Ok(Page {
+            items,
+            next_cursor: None,
+        })
+    }
+
+    async fn describe(&self, id: &ResourceId) -> connector_sdk::Result<ResourceDetails> {
+        let short = id.as_str().rsplit('/').next().unwrap_or(id.as_str());
+        Ok(ResourceDetails {
+            resource: Resource {
+                id: id.clone(),
+                kind: if id.as_str().contains("/subscriptions/") {
+                    ResourceKind::Subscription
+                } else {
+                    ResourceKind::Topic
+                },
+                name: short.to_string(),
+                parent: None,
+                metadata: BTreeMap::new(),
+            },
+            attributes: BTreeMap::new(),
+            children: vec![],
+        })
+    }
+}
+
+#[async_trait]
+impl ResourceCreate for PubSubConnector {
+    async fn create(&self, request: CreateResource) -> connector_sdk::Result<Resource> {
+        let full = format!("projects/{}/topics/{}", self.project_id, request.name);
+        let url = self.url(&full);
+        let resp = self
+            .apply_auth(self.http.put(&url).json(&serde_json::json!({})))
+            .send()
+            .await
+            .map_err(|e| ConnectorError::new(ConnectorErrorKind::Connection, e.to_string()))?;
+        if !resp.status().is_success() {
+            return Err(ConnectorError::new(
+                ConnectorErrorKind::Broker,
+                format!("Pub/Sub create failed: HTTP {}", resp.status()),
+            ));
+        }
+        Ok(Resource {
+            id: ResourceId::new(&full),
+            kind: ResourceKind::Topic,
+            name: request.name,
+            parent: None,
+            metadata: BTreeMap::new(),
+        })
+    }
+}
+
+#[async_trait]
+impl ResourceDelete for PubSubConnector {
+    async fn delete(&self, id: &ResourceId) -> connector_sdk::Result<()> {
+        let url = self.url(id.as_str());
+        self.apply_auth(self.http.delete(&url))
+            .send()
+            .await
+            .map_err(|e| ConnectorError::new(ConnectorErrorKind::Connection, e.to_string()))?;
+        Ok(())
+    }
+}
+
+#[async_trait]
+impl Publisher for PubSubConnector {
+    async fn publish(
+        &self,
+        target: &ResourceId,
+        message: NewMessage,
+    ) -> connector_sdk::Result<PublishResult> {
+        let url = self.url(&format!("{}:publish", target.as_str()));
+        let body = serde_json::json!({
+            "messages": [{
+                "data": B64.encode(&message.payload)
+            }]
+        });
+        let resp = self
+            .apply_auth(self.http.post(&url).json(&body))
+            .send()
+            .await
+            .map_err(|e| ConnectorError::new(ConnectorErrorKind::Connection, e.to_string()))?;
+        if !resp.status().is_success() {
+            return Err(ConnectorError::new(
+                ConnectorErrorKind::Broker,
+                format!("Pub/Sub publish failed: HTTP {}", resp.status()),
+            ));
+        }
+        Ok(PublishResult {
+            id: None,
+            position: None,
+            metadata: BTreeMap::new(),
+        })
+    }
+}
+
+#[async_trait]
+impl Browser for PubSubConnector {
+    fn browse_mode(&self) -> BrowseMode {
+        BrowseMode::ReceiveAffectsDelivery
+    }
+
+    async fn browse(
+        &self,
+        source: &ResourceId,
+        query: BrowseQuery,
+    ) -> connector_sdk::Result<MessagePage> {
+        if !source.as_str().contains("/subscriptions/") {
+            return Err(ConnectorError::new(
+                ConnectorErrorKind::InvalidRequest,
+                "Select a Pub/Sub Subscription to pull/browse messages",
+            ));
+        }
+        let limit = PageRequest::bounded(query.page.limit, 100);
+        let url = self.url(&format!("{}:pull", source.as_str()));
+        let resp: PullResp = self
+            .apply_auth(
+                self.http
+                    .post(&url)
+                    .json(&serde_json::json!({ "maxMessages": limit })),
+            )
+            .send()
+            .await
+            .map_err(|e| ConnectorError::new(ConnectorErrorKind::Connection, e.to_string()))?
+            .json()
+            .await
+            .unwrap_or(PullResp {
+                received_messages: vec![],
+            });
+
+        let items = resp
+            .received_messages
+            .into_iter()
+            .map(|rm| {
+                let bytes = B64.decode(&rm.message.data).unwrap_or_default();
+                let id = rm.message.message_id;
+                Message {
+                    id: id.clone(),
+                    key: None,
+                    headers: vec![],
+                    payload: bytes,
+                    timestamp: None,
+                    position: id.map(|v| MessagePosition::Opaque { value: v }),
+                    metadata: BTreeMap::from([("ackId".into(), serde_json::json!(rm.ack_id))]),
+                }
+            })
+            .collect();
+        Ok(Page {
+            items,
+            next_cursor: None,
+        })
+    }
+}
+
+#[async_trait]
+impl Tailer for PubSubConnector {
+    fn tail_mode(&self) -> TailMode {
+        TailMode::TemporaryResource
+    }
+
+    fn supported_start_points(&self) -> Vec<StartPointKind> {
+        vec![StartPointKind::Latest]
+    }
+
+    async fn start(
+        &self,
+        source: &ResourceId,
+        options: TailOptions,
+    ) -> connector_sdk::Result<TailHandle> {
+        let compiled = CompiledTailFilter::compile(options.filter)?;
+        let temp_sub = format!(
+            "projects/{}/subscriptions/streamhive-tail-{}",
+            self.project_id,
+            uuid::Uuid::new_v4()
+        );
+        let create_url = self.url(&temp_sub);
+        let resp = self
+            .apply_auth(
+                self.http
+                    .put(&create_url)
+                    .json(&serde_json::json!({ "topic": source.as_str() })),
+            )
+            .send()
+            .await
+            .map_err(|e| ConnectorError::new(ConnectorErrorKind::Connection, e.to_string()))?;
+        if !resp.status().is_success() {
+            return Err(ConnectorError::new(
+                ConnectorErrorKind::Broker,
+                format!("Failed to create temporary Pub/Sub subscription: HTTP {}", resp.status()),
+            ));
+        }
+
+        let (tx, rx) = mpsc::channel(128);
+        let cancel = CancellationToken::new();
+        let cancel_clone = cancel.clone();
+        let me = self.clone();
+
+        tokio::spawn(async move {
+            let pull_url = me.url(&format!("{temp_sub}:pull"));
+            let ack_url = me.url(&format!("{temp_sub}:acknowledge"));
+            loop {
+                tokio::select! {
+                    _ = cancel_clone.cancelled() => {
+                        let _ = me.apply_auth(me.http.delete(&me.url(&temp_sub))).send().await;
+                        let _ = tx.send(TailEvent::Ended { reason: "Cancelled".into() }).await;
+                        break;
+                    }
+                    res = me.apply_auth(me.http.post(&pull_url).json(&serde_json::json!({ "maxMessages": 50 }))).send() => {
+                        if let Ok(r) = res {
+                            if let Ok(pr) = r.json::<PullResp>().await {
+                                let mut ack_ids = Vec::new();
+                                let mut msgs = Vec::new();
+                                for rm in pr.received_messages {
+                                    ack_ids.push(rm.ack_id);
+                                    let bytes = B64.decode(&rm.message.data).unwrap_or_default();
+                                    let m = Message {
+                                        id: rm.message.message_id,
+                                        key: None,
+                                        headers: vec![],
+                                        payload: bytes,
+                                        timestamp: None,
+                                        position: None,
+                                        metadata: BTreeMap::new(),
+                                    };
+                                    if compiled.matches(&m) {
+                                        msgs.push(m);
+                                    }
+                                }
+                                if !ack_ids.is_empty() {
+                                    let _ = me.apply_auth(me.http.post(&ack_url).json(&serde_json::json!({ "ackIds": ack_ids }))).send().await;
+                                }
+                                if !msgs.is_empty() && tx.send(TailEvent::Messages { messages: msgs, dropped: 0 }).await.is_err() {
+                                    break;
+                                }
+                            }
+                        }
+                        tokio::time::sleep(Duration::from_millis(500)).await;
+                    }
+                }
+            }
+        });
+
+        Ok(TailHandle { rx, cancel })
+    }
+}
+
+#[async_trait]
+impl TopologyProvider for PubSubConnector {
+    async fn topology(&self) -> connector_sdk::Result<Topology> {
+        Ok(Topology {
+            kind: TopologyKind::ManagedService,
+            id: Some(self.project_id.clone()),
+            name: Some(format!("GCP Pub/Sub ({})", self.project_id)),
+            nodes: vec![TopologyNode {
+                id: "pubsub-managed".into(),
+                name: Some(format!("Project: {}", self.project_id)),
+                endpoint: Some(self.base_url.clone()),
+                role: Some(NodeRole::Managed),
+                health: Health::Healthy,
+                version: None,
+                metadata: BTreeMap::new(),
+            }],
+            edges: vec![],
+            metadata: BTreeMap::new(),
+        })
+    }
+}

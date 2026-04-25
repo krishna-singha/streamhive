@@ -1,10 +1,13 @@
 use connector_bullmq::BullMqConnectorFactory;
 use connector_fake::FakeConnectorFactory;
 use connector_kafka::KafkaConnectorFactory;
+use connector_nats::NatsConnectorFactory;
+use connector_pubsub::PubSubConnectorFactory;
 use connector_rabbitmq::RabbitMqConnectorFactory;
 use connector_redis_streams::RedisStreamsConnectorFactory;
 use connector_sdk::{ConfigSchema, ConnectorFactory};
 use connector_sidekiq::SidekiqConnectorFactory;
+use connector_sqs::SqsConnectorFactory;
 use serde::Serialize;
 use std::{collections::BTreeMap, sync::Arc};
 
@@ -30,6 +33,9 @@ impl ConnectorRegistry {
         reg.register(Arc::new(RedisStreamsConnectorFactory));
         reg.register(Arc::new(BullMqConnectorFactory));
         reg.register(Arc::new(SidekiqConnectorFactory));
+        reg.register(Arc::new(NatsConnectorFactory));
+        reg.register(Arc::new(SqsConnectorFactory));
+        reg.register(Arc::new(PubSubConnectorFactory));
         reg
     }
 
