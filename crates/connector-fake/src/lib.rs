@@ -19,6 +19,9 @@ use std::{
 use tokio::sync::{broadcast, mpsc};
 use tokio_util::sync::CancellationToken;
 
+#[cfg(test)]
+mod tests;
+
 pub struct FakeConnectorFactory;
 
 #[async_trait]
