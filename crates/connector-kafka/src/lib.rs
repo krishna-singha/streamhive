@@ -2,7 +2,7 @@ use async_trait::async_trait;
 use connector_sdk::{
     AttentionItem, BrowseCapability, BrowseMode, BrowseQuery, BrowseStart, Browser, CapabilitySet,
     CompiledTailFilter, ConfigField, ConfigSchema, ConnectionInfo, Connector, ConnectorConfig,
-    ConnectorError, ConnectorErrorKind, ConnectorFactory, ConnectorMetadata, CreateResource,
+    ConnectorError, ConnectorErrorKind, ConnectorFactory, ConnectorMetadata, ConsumerGroupSummary, CreateResource,
     FailedItem, FailedPage, FailureMapping, FailureStore, FailureStoreInfo, FieldKind,
     FilterCapability, Header, Health, ItemOutcome, ItemResult, Message, MessagePage,
     MessagePosition, MessageRef, NewMessage, NodeRole, OverviewData, OverviewStat, OverviewTable, Page, PageRequest, PublishResult,
@@ -618,6 +618,29 @@ impl Connector for KafkaConnector {
 
     async fn disconnect(&self) -> connector_sdk::Result<()> {
         Ok(())
+    }
+
+    async fn list_consumer_groups(&self) -> connector_sdk::Result<Vec<ConsumerGroupSummary>> {
+        let consumer = self.standalone_consumer()?;
+        tokio::task::spawn_blocking(move || {
+            let list = consumer
+                .fetch_group_list(None, OP_TIMEOUT)
+                .map_err(|e| ConnectorError::new(ConnectorErrorKind::Broker, e.to_string()))?;
+            let mut groups: Vec<ConsumerGroupSummary> = list
+                .groups()
+                .iter()
+                .map(|g| ConsumerGroupSummary {
+                    id: g.name().to_string(),
+                    state: g.state().to_string(),
+                    protocol_type: g.protocol_type().to_string(),
+                    members: g.members().len(),
+                })
+                .collect();
+            groups.sort_by(|a, b| a.id.cmp(&b.id));
+            Ok(groups)
+        })
+        .await
+        .map_err(|e| ConnectorError::new(ConnectorErrorKind::Other, e.to_string()))?
     }
 
     fn as_resource_discovery(&self) -> Option<&dyn ResourceDiscovery> {

@@ -6,6 +6,7 @@ import {
   FileArchive,
   Folder,
   Layers,
+  ListTree,
   Lock,
   Network,
   Play,
@@ -16,15 +17,18 @@ import {
   ShieldAlert,
   Square,
   Trash2,
+  Users,
 } from "lucide-react";
 import { api } from "./api/client";
 import { ConfirmDialog } from "./components/ConfirmDialog";
 import { ConnectionModal } from "./components/ConnectionModal";
+import { ConsumersTab } from "./features/consumers/ConsumersTab";
 import { FailuresTab } from "./features/failures/FailuresTab";
 import { FixturesTab } from "./features/fixtures/FixturesTab";
 import { MessagesTab } from "./features/messages/MessagesTab";
 import { OverviewTab } from "./features/overview/OverviewTab";
 import { PublishTab } from "./features/publishing/PublishTab";
+import { ResourcesTab } from "./features/resources/ResourcesTab";
 import { TailTab } from "./features/tail/TailTab";
 import { TopologyTab } from "./features/topology/TopologyTab";
 import { extractErrorMessage, type MainTabId, useAppStore } from "./stores/useAppStore";
@@ -79,12 +83,28 @@ export function App() {
     return resources.filter((r) => r.name.toLowerCase().includes(q));
   }, [resources, resourceFilter]);
 
+  const resourceNavLabel = useMemo(() => {
+    const kind = activeSession?.metadata.kind;
+    if (kind === "kafka" || kind === "fake") return "Topics";
+    if (kind === "redis_streams") return "Streams";
+    if (kind === "nats") return "Streams / Subjects";
+    if (kind === "pubsub") return "Topics & Subs";
+    if (kind === "rabbitmq") return "Queues & Exchanges";
+    return "Queues";
+  }, [activeSession?.metadata.kind]);
+
   const availableTabs = useMemo(() => {
     if (!activeSession) return [];
     const caps = activeSession.capabilities;
     const tabs: { id: MainTabId; label: string; icon: React.ReactNode }[] = [
       { id: "overview", label: "Overview", icon: <Activity size={13} /> },
     ];
+    if (caps.resource_discovery) {
+      tabs.push({ id: "resources", label: resourceNavLabel, icon: <ListTree size={13} /> });
+    }
+    if (caps.consumer_groups) {
+      tabs.push({ id: "consumers", label: "Consumer Groups", icon: <Users size={13} /> });
+    }
     if (caps.browse) {
       tabs.push({ id: "messages", label: "Messages", icon: <Database size={13} /> });
     }
@@ -102,7 +122,7 @@ export function App() {
       tabs.push({ id: "topology", label: "Topology", icon: <Network size={13} /> });
     }
     return tabs;
-  }, [activeSession]);
+  }, [activeSession, resourceNavLabel]);
 
   const handleCreateResource = async () => {
     if (!activeSession || !newResourceName.trim()) return;
@@ -176,9 +196,9 @@ export function App() {
         </button>
       </aside>
 
-      {/* Left Sidebar: Connections + Resources */}
+      {/* Left Sidebar: Connections + Navigation Views + Resources */}
       <aside className="sidebar">
-        <div className="sidebar-section" style={{ maxHeight: "42%" }}>
+        <div className="sidebar-section" style={{ maxHeight: "32%" }}>
           <div className="sidebar-header">
             <span>Connections ({connections.length})</span>
             <button className="btn-icon" onClick={openNewConnection} title="New Connection">
@@ -255,9 +275,32 @@ export function App() {
           </div>
         </div>
 
+        {/* Left Sidebar Views Navigation */}
+        {activeSession && (
+          <div className="sidebar-section" style={{ borderTop: "1px solid var(--border)" }}>
+            <div className="sidebar-header">
+              <span>Views</span>
+            </div>
+            <div className="sidebar-list">
+              {availableTabs.map((t) => (
+                <div
+                  key={t.id}
+                  className={`tree-row ${activeTab === t.id ? "active" : ""}`}
+                  onClick={() => setActiveTab(t.id)}
+                >
+                  <div className="tree-row-left">
+                    {t.icon}
+                    <span className="truncate">{t.label}</span>
+                  </div>
+                </div>
+              ))}
+            </div>
+          </div>
+        )}
+
         <div className="sidebar-section grow">
           <div className="sidebar-header">
-            <span>Resources</span>
+            <span>{resourceNavLabel} ({resources.length})</span>
             {activeSession && (
               <div style={{ display: "flex", gap: 2 }}>
                 {activeSession.capabilities.resource_create && !activeSession.read_only && (
@@ -317,7 +360,12 @@ export function App() {
                 <div
                   key={res.id}
                   className={`tree-row ${selectedResourceId === res.id ? "active" : ""}`}
-                  onClick={() => selectResource(res.id)}
+                  onClick={() => {
+                    selectResource(res.id);
+                    if (activeTab === "overview" || activeTab === "resources" || activeTab === "consumers" || activeTab === "topology") {
+                      if (activeSession.capabilities.browse) setActiveTab("messages");
+                    }
+                  }}
                 >
                   <div className="tree-row-left">
                     <span className="badge" style={{ fontSize: 10 }}>
@@ -402,29 +450,17 @@ export function App() {
             )}
           </div>
         ) : (
-          <>
-            <div className="tab-bar">
-              {availableTabs.map((t) => (
-                <button
-                  key={t.id}
-                  className={`tab-btn ${activeTab === t.id ? "active" : ""}`}
-                  onClick={() => setActiveTab(t.id)}
-                >
-                  {t.icon}
-                  <span>{t.label}</span>
-                </button>
-              ))}
-            </div>
-            <div className="tab-content">
-              {activeTab === "overview" && <OverviewTab session={activeSession} />}
-              {activeTab === "messages" && <MessagesTab session={activeSession} />}
-              {activeTab === "publish" && <PublishTab session={activeSession} />}
-              {activeTab === "tail" && <TailTab session={activeSession} />}
-              {activeTab === "failures" && <FailuresTab session={activeSession} />}
-              {activeTab === "fixtures" && <FixturesTab session={activeSession} />}
-              {activeTab === "topology" && <TopologyTab session={activeSession} />}
-            </div>
-          </>
+          <div className="tab-content">
+            {activeTab === "overview" && <OverviewTab session={activeSession} />}
+            {activeTab === "resources" && <ResourcesTab session={activeSession} />}
+            {activeTab === "consumers" && <ConsumersTab session={activeSession} />}
+            {activeTab === "messages" && <MessagesTab session={activeSession} />}
+            {activeTab === "publish" && <PublishTab session={activeSession} />}
+            {activeTab === "tail" && <TailTab session={activeSession} />}
+            {activeTab === "failures" && <FailuresTab session={activeSession} />}
+            {activeTab === "fixtures" && <FixturesTab session={activeSession} />}
+            {activeTab === "topology" && <TopologyTab session={activeSession} />}
+          </div>
         )}
       </main>
 

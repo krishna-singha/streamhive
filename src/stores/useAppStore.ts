@@ -9,6 +9,8 @@ import type {
 
 export type MainTabId =
   | "overview"
+  | "resources"
+  | "consumers"
   | "messages"
   | "publish"
   | "tail"

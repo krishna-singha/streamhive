@@ -57,6 +57,7 @@ pub fn run() {
             commands::list_failed_items,
             commands::retry_failed_items,
             commands::get_overview,
+            commands::list_consumer_groups,
             commands::get_topology,
             commands::list_fixtures,
             commands::capture_fixture,

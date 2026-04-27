@@ -116,6 +116,14 @@ pub struct OverviewData {
     pub tables: Vec<OverviewTable>,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ConsumerGroupSummary {
+    pub id: String,
+    pub state: String,
+    pub protocol_type: String,
+    pub members: usize,
+}
+
 #[async_trait]
 pub trait ConnectorFactory: Send + Sync {
     fn kind(&self) -> &'static str;
@@ -174,6 +182,10 @@ pub trait Connector: Send + Sync {
     }
 
     async fn disconnect(&self) -> Result<()>;
+
+    async fn list_consumer_groups(&self) -> Result<Vec<ConsumerGroupSummary>> {
+        Ok(vec![])
+    }
 
     fn as_resource_discovery(&self) -> Option<&dyn ResourceDiscovery> {
         None

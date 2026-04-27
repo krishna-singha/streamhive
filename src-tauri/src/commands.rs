@@ -534,6 +534,15 @@ pub async fn get_overview(
 }
 
 #[tauri::command]
+pub async fn list_consumer_groups(
+    state: State<'_, AppState>,
+    connection_id: String,
+) -> connector_sdk::Result<Vec<connector_sdk::ConsumerGroupSummary>> {
+    let session = state.get_session(&connection_id)?;
+    with_timeout(REQUEST_TIMEOUT, session.connector.list_consumer_groups()).await
+}
+
+#[tauri::command]
 pub async fn get_topology(
     state: State<'_, AppState>,
     connection_id: String,

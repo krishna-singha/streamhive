@@ -195,6 +195,13 @@ export interface OverviewData {
   tables: OverviewTable[];
 }
 
+export interface ConsumerGroupSummary {
+  id: string;
+  state: string;
+  protocol_type: string;
+  members: number;
+}
+
 export type ResourceKind =
   | "topic"
   | "partition"

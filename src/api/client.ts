@@ -191,6 +191,11 @@ export const api = {
   getOverview: (connectionId: string) =>
     invoke<import("../types/streamhive").OverviewData>("get_overview", { connectionId }),
 
+  listConsumerGroups: (connectionId: string) =>
+    invoke<import("../types/streamhive").ConsumerGroupSummary[]>("list_consumer_groups", {
+      connectionId,
+    }),
+
   getTopology: (connectionId: string) =>
     invoke<Topology>("get_topology", { connectionId }),
 
