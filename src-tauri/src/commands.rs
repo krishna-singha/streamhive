@@ -523,7 +523,14 @@ pub async fn get_overview(
     connection_id: String,
 ) -> connector_sdk::Result<OverviewData> {
     let session = state.get_session(&connection_id)?;
-    with_timeout(REQUEST_TIMEOUT, session.connector.overview()).await
+    let start = Instant::now();
+    let mut data = with_timeout(REQUEST_TIMEOUT, session.connector.overview()).await?;
+    data.latency_ms = start.elapsed().as_millis() as u64;
+    data.refreshed_at_ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis() as i64;
+    Ok(data)
 }
 
 #[tauri::command]

@@ -242,8 +242,14 @@ fn inject_vhost_and_creds(url: &str, user: &str, pass: &str, vhost: &str) -> Str
 #[derive(Deserialize)]
 struct MgmtQueue {
     name: String,
+    #[serde(rename = "type", default)]
+    queue_type: Option<String>,
     #[serde(default)]
     messages: u64,
+    #[serde(default)]
+    messages_ready: u64,
+    #[serde(default)]
+    messages_unacknowledged: u64,
     #[serde(default)]
     consumers: u64,
     #[serde(default)]
@@ -327,13 +333,14 @@ impl Connector for RabbitMqConnector {
     }
 
     async fn overview(&self) -> connector_sdk::Result<connector_sdk::OverviewData> {
-        use connector_sdk::{OverviewData, OverviewStat, OverviewTable};
+        use connector_sdk::{AttentionItem, OverviewData, OverviewStat, OverviewTable};
         let mut stats = vec![OverviewStat {
             label: "Virtual Host".into(),
             value: self.vhost.clone(),
             tone: Some("info".into()),
         }];
         let mut tables = Vec::new();
+        let mut attention = Vec::new();
 
         if self.management_url.is_some() {
             let enc_vhost = urlencoding::encode(&self.vhost);
@@ -342,6 +349,8 @@ impl Connector for RabbitMqConnector {
                 .await
             {
                 let total_msgs: u64 = queues.iter().map(|q| q.messages).sum();
+                let ready_msgs: u64 = queues.iter().map(|q| q.messages_ready).sum();
+                let unacked_msgs: u64 = queues.iter().map(|q| q.messages_unacknowledged).sum();
                 let total_consumers: u64 = queues.iter().map(|q| q.consumers).sum();
                 stats.push(OverviewStat {
                     label: "Queues".into(),
@@ -349,7 +358,17 @@ impl Connector for RabbitMqConnector {
                     tone: None,
                 });
                 stats.push(OverviewStat {
-                    label: "Messages Ready/Total".into(),
+                    label: "Ready Messages".into(),
+                    value: ready_msgs.to_string(),
+                    tone: Some(if ready_msgs > 0 { "warn" } else { "ok" }.into()),
+                });
+                stats.push(OverviewStat {
+                    label: "Unacked Messages".into(),
+                    value: unacked_msgs.to_string(),
+                    tone: None,
+                });
+                stats.push(OverviewStat {
+                    label: "Total Messages".into(),
                     value: total_msgs.to_string(),
                     tone: None,
                 });
@@ -357,6 +376,48 @@ impl Connector for RabbitMqConnector {
                     label: "Consumers".into(),
                     value: total_consumers.to_string(),
                     tone: None,
+                });
+
+                let mut q_rows = Vec::new();
+                let mut q_ids = Vec::new();
+                let mut q_hl = Vec::new();
+                for q in &queues {
+                    let unconsumed = q.messages_ready > 0 && q.consumers == 0;
+                    if unconsumed && attention.len() < 5 {
+                        attention.push(AttentionItem {
+                            resource_id: Some(format!("queue:{}", q.name)),
+                            title: format!("Queue '{}'", q.name),
+                            detail: format!("{} ready message(s) with 0 consumers", q.messages_ready),
+                            severity: "warn".into(),
+                            target_tab: Some("messages".into()),
+                        });
+                    }
+                    q_ids.push(Some(format!("queue:{}", q.name)));
+                    q_hl.push(if unconsumed { Some("warn".into()) } else { None });
+                    q_rows.push(vec![
+                        q.name.clone(),
+                        q.queue_type.clone().unwrap_or_else(|| "classic".into()),
+                        q.messages_ready.to_string(),
+                        q.messages_unacknowledged.to_string(),
+                        q.messages.to_string(),
+                        q.consumers.to_string(),
+                        if q.durable { "yes" } else { "no" }.into(),
+                    ]);
+                }
+                tables.push(OverviewTable {
+                    title: "Queues".into(),
+                    columns: vec![
+                        "Name".into(),
+                        "Type".into(),
+                        "Ready".into(),
+                        "Unacked".into(),
+                        "Total".into(),
+                        "Consumers".into(),
+                        "Durable".into(),
+                    ],
+                    rows: q_rows,
+                    row_resource_ids: q_ids,
+                    row_highlights: q_hl,
                 });
             }
             if let Ok(nodes) = self.mgmt_get::<Vec<MgmtNode>>("/api/nodes").await {
@@ -385,11 +446,19 @@ impl Connector for RabbitMqConnector {
                             ]
                         })
                         .collect(),
+                    row_resource_ids: vec![],
+                    row_highlights: vec![],
                 });
             }
         }
 
-        Ok(OverviewData { stats, tables })
+        Ok(OverviewData {
+            refreshed_at_ms: 0,
+            latency_ms: 0,
+            attention,
+            stats,
+            tables,
+        })
     }
 
     async fn disconnect(&self) -> connector_sdk::Result<()> {

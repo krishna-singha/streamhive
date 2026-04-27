@@ -182,7 +182,7 @@ impl Connector for NatsConnector {
     }
 
     async fn overview(&self) -> connector_sdk::Result<connector_sdk::OverviewData> {
-        use connector_sdk::{OverviewData, OverviewStat};
+        use connector_sdk::{OverviewData, OverviewStat, OverviewTable};
         let mut stats = vec![OverviewStat {
             label: "Configured Servers".into(),
             value: self.urls.len().to_string(),
@@ -219,28 +219,78 @@ impl Connector for NatsConnector {
                     }
                 }
             }
-            if let Ok(resp) = http.get(format!("{base}/jsz")).send().await {
-                if let Ok(j) = resp.json::<serde_json::Value>().await {
-                    if let Some(streams) = j.get("streams").and_then(|x| x.as_u64()) {
-                        stats.push(OverviewStat {
-                            label: "JetStream Streams".into(),
-                            value: streams.to_string(),
-                            tone: None,
-                        });
-                    }
-                    if let Some(consumers) = j.get("consumers").and_then(|x| x.as_u64()) {
-                        stats.push(OverviewStat {
-                            label: "JetStream Consumers".into(),
-                            value: consumers.to_string(),
-                            tone: None,
-                        });
-                    }
-                }
-            }
         }
+
+        let mut streams_iter = self.js.streams();
+        let mut js_rows = Vec::new();
+        let mut js_ids = Vec::new();
+        let mut total_msgs: u64 = 0;
+        let mut total_bytes: u64 = 0;
+        let mut total_consumers: usize = 0;
+        while let Some(Ok(info)) = streams_iter.next().await {
+            total_msgs += info.state.messages;
+            total_bytes += info.state.bytes;
+            total_consumers += info.state.consumer_count;
+            js_ids.push(Some(format!("stream:{}", info.config.name)));
+            js_rows.push(vec![
+                info.config.name.clone(),
+                info.config.subjects.join(", "),
+                info.state.messages.to_string(),
+                info.state.bytes.to_string(),
+                info.state.consumer_count.to_string(),
+                format!("{:?}", info.config.storage),
+                format!("{:?}", info.config.retention),
+                info.config.num_replicas.to_string(),
+            ]);
+        }
+        stats.push(OverviewStat {
+            label: "JetStream Streams".into(),
+            value: js_rows.len().to_string(),
+            tone: None,
+        });
+        stats.push(OverviewStat {
+            label: "JetStream Consumers".into(),
+            value: total_consumers.to_string(),
+            tone: None,
+        });
+        stats.push(OverviewStat {
+            label: "Stored Messages".into(),
+            value: total_msgs.to_string(),
+            tone: None,
+        });
+        stats.push(OverviewStat {
+            label: "Stored Bytes".into(),
+            value: total_bytes.to_string(),
+            tone: None,
+        });
+
+        let tables = if js_rows.is_empty() {
+            vec![]
+        } else {
+            vec![OverviewTable {
+                title: "JetStream Streams".into(),
+                columns: vec![
+                    "Name".into(),
+                    "Subjects".into(),
+                    "Messages".into(),
+                    "Bytes".into(),
+                    "Consumers".into(),
+                    "Storage".into(),
+                    "Retention".into(),
+                    "Replicas".into(),
+                ],
+                rows: js_rows,
+                row_resource_ids: js_ids,
+                row_highlights: vec![],
+            }]
+        };
+
         Ok(OverviewData {
+            refreshed_at_ms: 0,
+            latency_ms: 0,
+            attention: vec![],
             stats,
-            tables: vec![],
+            tables,
         })
     }
 

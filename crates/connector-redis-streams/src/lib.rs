@@ -112,7 +112,57 @@ impl Connector for RedisStreamsConnector {
     }
 
     async fn overview(&self) -> connector_sdk::Result<connector_sdk::OverviewData> {
-        self.core.info_overview(vec![]).await
+        use connector_sdk::{OverviewStat, OverviewTable};
+        let streams = self
+            .list_resources(None, PageRequest { limit: 100, cursor: None })
+            .await?
+            .items;
+        let dlq_map: BTreeMap<String, String> = self
+            .failure_mappings
+            .iter()
+            .map(|m| (m.target.clone(), m.source.clone()))
+            .collect();
+
+        let mut total_entries: i64 = 0;
+        let mut rows = Vec::new();
+        let mut row_ids = Vec::new();
+        for s in &streams {
+            let mut cmd = redis::cmd("XLEN");
+            cmd.arg(s.id.as_str());
+            let len = match self.core.query_value(&cmd).await {
+                Ok(Value::Int(i)) => i,
+                _ => 0,
+            };
+            total_entries += len;
+            let dlq = dlq_map.get(&s.name).cloned().unwrap_or_else(|| "—".into());
+            row_ids.push(Some(s.id.as_str().to_string()));
+            rows.push(vec![s.name.clone(), len.to_string(), dlq]);
+        }
+
+        let extra = vec![
+            OverviewStat {
+                label: "Streams".into(),
+                value: streams.len().to_string(),
+                tone: None,
+            },
+            OverviewStat {
+                label: "Stored Entries".into(),
+                value: total_entries.to_string(),
+                tone: None,
+            },
+        ];
+        let tables = if rows.is_empty() {
+            vec![]
+        } else {
+            vec![OverviewTable {
+                title: "Streams".into(),
+                columns: vec!["Stream".into(), "Length".into(), "Mapped DLQ".into()],
+                rows,
+                row_resource_ids: row_ids,
+                row_highlights: vec![],
+            }]
+        };
+        self.core.info_overview(extra, tables, vec![]).await
     }
 
     async fn disconnect(&self) -> connector_sdk::Result<()> {

@@ -1,6 +1,7 @@
 use connector_sdk::{
-    ConfigField, ConnectorConfig, ConnectorError, ConnectorErrorKind, FieldKind, Health, NodeRole,
-    OverviewData, OverviewStat, Result, Secrets, Topology, TopologyKind, TopologyNode,
+    AttentionItem, ConfigField, ConnectorConfig, ConnectorError, ConnectorErrorKind, FieldKind,
+    Health, NodeRole, OverviewData, OverviewStat, OverviewTable, Result, Secrets, Topology,
+    TopologyKind, TopologyNode,
 };
 use redis::{
     aio::ConnectionManager,
@@ -275,7 +276,12 @@ impl RedisCore {
         Ok(value_to_string(&val).unwrap_or_else(|| "PONG".into()))
     }
 
-    pub async fn info_overview(&self, extra_stats: Vec<OverviewStat>) -> Result<OverviewData> {
+    pub async fn info_overview(
+        &self,
+        extra_stats: Vec<OverviewStat>,
+        tables: Vec<OverviewTable>,
+        attention: Vec<AttentionItem>,
+    ) -> Result<OverviewData> {
         let val = self.query_value(&redis::cmd("INFO")).await?;
         let raw = value_to_string(&val).unwrap_or_default();
         let mut parsed = BTreeMap::new();
@@ -325,8 +331,11 @@ impl RedisCore {
         ];
         stats.extend(extra_stats);
         Ok(OverviewData {
+            refreshed_at_ms: 0,
+            latency_ms: 0,
+            attention,
             stats,
-            tables: vec![],
+            tables,
         })
     }
 

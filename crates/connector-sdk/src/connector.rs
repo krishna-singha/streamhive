@@ -81,14 +81,35 @@ pub struct OverviewStat {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AttentionItem {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub resource_id: Option<String>,
+    pub title: String,
+    pub detail: String,
+    pub severity: String, // "warn" | "error"
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub target_tab: Option<String>, // "messages" | "failures"
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct OverviewTable {
     pub title: String,
     pub columns: Vec<String>,
     pub rows: Vec<Vec<String>>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub row_resource_ids: Vec<Option<String>>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub row_highlights: Vec<Option<String>>, // "warn" | "error"
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct OverviewData {
+    #[serde(default)]
+    pub refreshed_at_ms: i64,
+    #[serde(default)]
+    pub latency_ms: u64,
+    #[serde(default)]
+    pub attention: Vec<AttentionItem>,
     #[serde(default)]
     pub stats: Vec<OverviewStat>,
     #[serde(default)]
@@ -144,6 +165,9 @@ pub trait Connector: Send + Sync {
             });
         }
         Ok(OverviewData {
+            refreshed_at_ms: 0,
+            latency_ms: 0,
+            attention: vec![],
             stats,
             tables: vec![],
         })

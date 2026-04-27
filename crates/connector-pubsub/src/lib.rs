@@ -222,6 +222,85 @@ impl Connector for PubSubConnector {
         })
     }
 
+    async fn overview(&self) -> connector_sdk::Result<connector_sdk::OverviewData> {
+        use connector_sdk::{OverviewData, OverviewStat, OverviewTable};
+        let all = self.list_resources(None, PageRequest::default()).await?.items;
+        let topics: Vec<_> = all
+            .iter()
+            .filter(|r| r.kind == ResourceKind::Topic)
+            .collect();
+        let subs: Vec<_> = all
+            .iter()
+            .filter(|r| r.kind == ResourceKind::Subscription)
+            .collect();
+
+        let stats = vec![
+            OverviewStat {
+                label: "Project ID".into(),
+                value: self.project_id.clone(),
+                tone: Some("info".into()),
+            },
+            OverviewStat {
+                label: "Topics".into(),
+                value: topics.len().to_string(),
+                tone: None,
+            },
+            OverviewStat {
+                label: "Subscriptions".into(),
+                value: subs.len().to_string(),
+                tone: None,
+            },
+        ];
+
+        let mut tables = Vec::new();
+        if !topics.is_empty() {
+            tables.push(OverviewTable {
+                title: "Topics".into(),
+                columns: vec!["Name".into(), "Linked Subscriptions".into()],
+                rows: topics
+                    .iter()
+                    .map(|t| {
+                        let linked = subs
+                            .iter()
+                            .filter(|s| s.parent.as_ref() == Some(&t.id))
+                            .count();
+                        vec![t.name.clone(), linked.to_string()]
+                    })
+                    .collect(),
+                row_resource_ids: topics.iter().map(|t| Some(t.id.as_str().to_string())).collect(),
+                row_highlights: vec![],
+            });
+        }
+        if !subs.is_empty() {
+            tables.push(OverviewTable {
+                title: "Subscriptions".into(),
+                columns: vec!["Name".into(), "Source Topic".into()],
+                rows: subs
+                    .iter()
+                    .map(|s| {
+                        let topic_name = s
+                            .parent
+                            .as_ref()
+                            .and_then(|p| p.as_str().rsplit('/').next())
+                            .unwrap_or("—")
+                            .to_string();
+                        vec![s.name.clone(), topic_name]
+                    })
+                    .collect(),
+                row_resource_ids: subs.iter().map(|s| Some(s.id.as_str().to_string())).collect(),
+                row_highlights: vec![],
+            });
+        }
+
+        Ok(OverviewData {
+            refreshed_at_ms: 0,
+            latency_ms: 0,
+            attention: vec![],
+            stats,
+            tables,
+        })
+    }
+
     async fn disconnect(&self) -> connector_sdk::Result<()> {
         Ok(())
     }

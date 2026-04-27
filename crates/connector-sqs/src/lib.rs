@@ -157,6 +157,138 @@ impl Connector for SqsConnector {
         })
     }
 
+    async fn overview(&self) -> connector_sdk::Result<connector_sdk::OverviewData> {
+        use connector_sdk::{AttentionItem, OverviewData, OverviewStat, OverviewTable};
+        let queues = self
+            .list_resources(None, PageRequest { limit: 100, cursor: None })
+            .await?
+            .items;
+        let mut std_count = 0usize;
+        let mut fifo_count = 0usize;
+        let mut total_visible = 0u64;
+        let mut total_inflight = 0u64;
+        let mut total_delayed = 0u64;
+        let mut dlq_policy_count = 0usize;
+        let mut rows = Vec::new();
+        let mut row_ids = Vec::new();
+        let mut attention = Vec::new();
+
+        for q in &queues {
+            let is_fifo = q.name.ends_with(".fifo");
+            if is_fifo {
+                fifo_count += 1;
+            } else {
+                std_count += 1;
+            }
+            let attrs = self
+                .describe(&q.id)
+                .await
+                .map(|d| d.attributes)
+                .unwrap_or_default();
+            let get_u64 = |k: &str| {
+                attrs
+                    .get(k)
+                    .and_then(|v| v.as_str())
+                    .and_then(|s| s.parse::<u64>().ok())
+                    .unwrap_or(0)
+            };
+            let vis = get_u64("ApproximateNumberOfMessages");
+            let inf = get_u64("ApproximateNumberOfMessagesNotVisible");
+            let del = get_u64("ApproximateNumberOfMessagesDelayed");
+            let has_dlq = attrs.contains_key("RedrivePolicy");
+            if has_dlq {
+                dlq_policy_count += 1;
+            }
+            total_visible += vis;
+            total_inflight += inf;
+            total_delayed += del;
+
+            if vis > 0 && attention.len() < 5 {
+                attention.push(AttentionItem {
+                    resource_id: Some(q.id.as_str().to_string()),
+                    title: format!("SQS Queue '{}'", q.name),
+                    detail: format!("{vis} approx visible, {inf} in-flight"),
+                    severity: "warn".into(),
+                    target_tab: Some("messages".into()),
+                });
+            }
+            row_ids.push(Some(q.id.as_str().to_string()));
+            rows.push(vec![
+                q.name.clone(),
+                if is_fifo { "FIFO" } else { "Standard" }.into(),
+                vis.to_string(),
+                inf.to_string(),
+                del.to_string(),
+                if has_dlq { "Configured" } else { "—" }.into(),
+            ]);
+        }
+
+        let stats = vec![
+            OverviewStat {
+                label: "Region".into(),
+                value: self.region.clone(),
+                tone: Some("info".into()),
+            },
+            OverviewStat {
+                label: "Queues".into(),
+                value: queues.len().to_string(),
+                tone: None,
+            },
+            OverviewStat {
+                label: "Standard / FIFO".into(),
+                value: format!("{std_count} / {fifo_count}"),
+                tone: None,
+            },
+            OverviewStat {
+                label: "Approx Visible".into(),
+                value: total_visible.to_string(),
+                tone: Some(if total_visible > 0 { "warn" } else { "ok" }.into()),
+            },
+            OverviewStat {
+                label: "Approx In-Flight".into(),
+                value: total_inflight.to_string(),
+                tone: None,
+            },
+            OverviewStat {
+                label: "Approx Delayed".into(),
+                value: total_delayed.to_string(),
+                tone: None,
+            },
+            OverviewStat {
+                label: "Queues w/ DLQ".into(),
+                value: dlq_policy_count.to_string(),
+                tone: None,
+            },
+        ];
+
+        let tables = if rows.is_empty() {
+            vec![]
+        } else {
+            vec![OverviewTable {
+                title: "SQS Queues".into(),
+                columns: vec![
+                    "Name".into(),
+                    "Type".into(),
+                    "Visible".into(),
+                    "In-Flight".into(),
+                    "Delayed".into(),
+                    "Dead-Letter Policy".into(),
+                ],
+                rows,
+                row_resource_ids: row_ids,
+                row_highlights: vec![],
+            }]
+        };
+
+        Ok(OverviewData {
+            refreshed_at_ms: 0,
+            latency_ms: 0,
+            attention,
+            stats,
+            tables,
+        })
+    }
+
     async fn disconnect(&self) -> connector_sdk::Result<()> {
         Ok(())
     }

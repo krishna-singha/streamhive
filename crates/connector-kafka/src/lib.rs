@@ -1,6 +1,6 @@
 use async_trait::async_trait;
 use connector_sdk::{
-    BrowseCapability, BrowseMode, BrowseQuery, BrowseStart, Browser, CapabilitySet,
+    AttentionItem, BrowseCapability, BrowseMode, BrowseQuery, BrowseStart, Browser, CapabilitySet,
     CompiledTailFilter, ConfigField, ConfigSchema, ConnectionInfo, Connector, ConnectorConfig,
     ConnectorError, ConnectorErrorKind, ConnectorFactory, ConnectorMetadata, CreateResource,
     FailedItem, FailedPage, FailureMapping, FailureStore, FailureStoreInfo, FieldKind,
@@ -321,7 +321,13 @@ impl Connector for KafkaConnector {
 
     async fn overview(&self) -> connector_sdk::Result<OverviewData> {
         let consumer = self.standalone_consumer()?;
-        let (mut stats, mut tables, first_broker_id) = tokio::task::spawn_blocking(move || {
+        let dlq_map: BTreeMap<String, String> = self
+            .failure_mappings
+            .iter()
+            .map(|m| (m.target.clone(), m.source.clone()))
+            .collect();
+
+        let (mut stats, tables, mut attention, first_broker_id) = tokio::task::spawn_blocking(move || {
             let meta = consumer
                 .fetch_metadata(None, OP_TIMEOUT)
                 .map_err(|e| ConnectorError::new(ConnectorErrorKind::Connection, e.to_string()))?;
@@ -340,7 +346,8 @@ impl Connector for KafkaConnector {
             let mut total_replicas = 0usize;
             let mut in_sync_replicas = 0usize;
             let mut user_topics = 0usize;
-            let mut topic_rows: Vec<(usize, Vec<String>)> = Vec::new();
+            let mut topic_rows: Vec<(usize, String, Vec<String>, Option<String>)> = Vec::new();
+            let mut attention: Vec<AttentionItem> = Vec::new();
 
             let mut leaders_per_broker: BTreeMap<i32, usize> = BTreeMap::new();
             let mut replicas_per_broker: BTreeMap<i32, usize> = BTreeMap::new();
@@ -355,12 +362,15 @@ impl Connector for KafkaConnector {
                     user_topics += 1;
                 }
                 let mut t_urp = 0usize;
+                let mut t_off = 0usize;
                 let mut rf = 0usize;
                 for p in t.partitions() {
                     total_partitions += 1;
                     if p.leader() >= 0 {
                         online_partitions += 1;
                         *leaders_per_broker.entry(p.leader()).or_insert(0) += 1;
+                    } else {
+                        t_off += 1;
                     }
                     let reps = p.replicas().len();
                     rf = rf.max(reps);
@@ -375,22 +385,42 @@ impl Connector for KafkaConnector {
                         *replicas_per_broker.entry(r).or_insert(0) += 1;
                     }
                 }
+                if t_off > 0 || t_urp > 0 {
+                    attention.push(AttentionItem {
+                        resource_id: if is_internal { None } else { Some(t.name().to_string()) },
+                        title: format!("Topic '{}'", t.name()),
+                        detail: format!("{t_off} offline partition(s), {t_urp} under-replicated"),
+                        severity: if t_off > 0 { "error" } else { "warn" }.into(),
+                        target_tab: Some("messages".into()),
+                    });
+                }
                 if !is_internal {
+                    let dlq = dlq_map.get(t.name()).cloned().unwrap_or_else(|| "—".into());
+                    let highlight = if t_off > 0 {
+                        Some("error".into())
+                    } else if t_urp > 0 {
+                        Some("warn".into())
+                    } else {
+                        None
+                    };
                     topic_rows.push((
                         t.partitions().len(),
+                        t.name().to_string(),
                         vec![
                             t.name().to_string(),
                             t.partitions().len().to_string(),
                             rf.to_string(),
+                            t_off.to_string(),
                             t_urp.to_string(),
+                            dlq,
                         ],
+                        highlight,
                     ));
                 }
             }
 
-            topic_rows.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1[0].cmp(&b.1[0])));
-            let top_topics: Vec<Vec<String>> =
-                topic_rows.into_iter().take(10).map(|(_, r)| r).collect();
+            topic_rows.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+            let top_topics = topic_rows.into_iter().take(50).collect::<Vec<_>>();
 
             let offline_partitions = total_partitions.saturating_sub(online_partitions);
             let out_of_sync = total_replicas.saturating_sub(in_sync_replicas);
@@ -491,21 +521,30 @@ impl Connector for KafkaConnector {
                     "Partitions Skew".into(),
                 ],
                 rows,
+                row_resource_ids: vec![],
+                row_highlights: vec![],
             }];
             if !top_topics.is_empty() {
+                let row_ids = top_topics.iter().map(|(_, n, _, _)| Some(n.clone())).collect();
+                let row_hl = top_topics.iter().map(|(_, _, _, h)| h.clone()).collect();
+                let t_rows = top_topics.into_iter().map(|(_, _, r, _)| r).collect();
                 tables.push(OverviewTable {
-                    title: "Top Topics (by Partitions)".into(),
+                    title: "Topics".into(),
                     columns: vec![
                         "Topic".into(),
                         "Partitions".into(),
                         "Replication".into(),
+                        "Offline".into(),
                         "URP".into(),
+                        "Mapped DLQ".into(),
                     ],
-                    rows: top_topics,
+                    rows: t_rows,
+                    row_resource_ids: row_ids,
+                    row_highlights: row_hl,
                 });
             }
 
-            Ok::<_, ConnectorError>((stats, tables, first_broker_id))
+            Ok::<_, ConnectorError>((stats, tables, attention, first_broker_id))
         })
         .await
         .map_err(|e| ConnectorError::new(ConnectorErrorKind::Other, e.to_string()))??;
@@ -567,8 +606,14 @@ impl Connector for KafkaConnector {
             }
         }
 
-        let _ = &mut tables;
-        Ok(OverviewData { stats, tables })
+        attention.truncate(5);
+        Ok(OverviewData {
+            refreshed_at_ms: 0,
+            latency_ms: 0,
+            attention,
+            stats,
+            tables,
+        })
     }
 
     async fn disconnect(&self) -> connector_sdk::Result<()> {

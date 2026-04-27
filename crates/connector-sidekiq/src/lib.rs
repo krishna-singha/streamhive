@@ -125,7 +125,97 @@ impl Connector for SidekiqConnector {
     }
 
     async fn overview(&self) -> connector_sdk::Result<connector_sdk::OverviewData> {
-        self.core.info_overview(vec![]).await
+        use connector_sdk::{AttentionItem, OverviewStat, OverviewTable};
+        let queues = self
+            .list_resources(None, PageRequest::default())
+            .await?
+            .items;
+        let mut total_enqueued = 0i64;
+        let mut rows = Vec::new();
+        let mut row_ids = Vec::new();
+        for q in &queues {
+            let mut cmd = redis::cmd("LLEN");
+            cmd.arg(self.k(&format!("queue:{}", q.name)));
+            let len = match self.core.query_value(&cmd).await {
+                Ok(Value::Int(i)) => i,
+                _ => 0,
+            };
+            total_enqueued += len;
+            row_ids.push(Some(q.name.clone()));
+            rows.push(vec![q.name.clone(), len.to_string()]);
+        }
+
+        let zcard = |key: String| async move {
+            let mut cmd = redis::cmd("ZCARD");
+            cmd.arg(key);
+            match self.core.query_value(&cmd).await {
+                Ok(Value::Int(i)) => i,
+                _ => 0,
+            }
+        };
+        let scheduled = zcard(self.k("schedule")).await;
+        let retries = zcard(self.k("retry")).await;
+        let dead = zcard(self.k("dead")).await;
+
+        let mut attention = Vec::new();
+        if dead > 0 {
+            attention.push(AttentionItem {
+                resource_id: None,
+                title: "Sidekiq Dead Set".into(),
+                detail: format!("{dead} dead job(s) require manual review"),
+                severity: "error".into(),
+                target_tab: Some("failures".into()),
+            });
+        }
+        if retries > 0 {
+            attention.push(AttentionItem {
+                resource_id: None,
+                title: "Sidekiq Retry Set".into(),
+                detail: format!("{retries} job(s) waiting for retry"),
+                severity: "warn".into(),
+                target_tab: Some("failures".into()),
+            });
+        }
+
+        let extra = vec![
+            OverviewStat {
+                label: "Queues".into(),
+                value: queues.len().to_string(),
+                tone: None,
+            },
+            OverviewStat {
+                label: "Enqueued Jobs".into(),
+                value: total_enqueued.to_string(),
+                tone: None,
+            },
+            OverviewStat {
+                label: "Scheduled".into(),
+                value: scheduled.to_string(),
+                tone: None,
+            },
+            OverviewStat {
+                label: "Retries".into(),
+                value: retries.to_string(),
+                tone: Some(if retries > 0 { "warn" } else { "ok" }.into()),
+            },
+            OverviewStat {
+                label: "Dead Jobs".into(),
+                value: dead.to_string(),
+                tone: Some(if dead > 0 { "error" } else { "ok" }.into()),
+            },
+        ];
+        let tables = if rows.is_empty() {
+            vec![]
+        } else {
+            vec![OverviewTable {
+                title: "Sidekiq Queues".into(),
+                columns: vec!["Queue".into(), "Waiting Jobs".into()],
+                rows,
+                row_resource_ids: row_ids,
+                row_highlights: vec![],
+            }]
+        };
+        self.core.info_overview(extra, tables, attention).await
     }
 
     async fn disconnect(&self) -> connector_sdk::Result<()> {

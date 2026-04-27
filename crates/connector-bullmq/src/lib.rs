@@ -176,13 +176,130 @@ impl Connector for BullMqConnector {
     }
 
     async fn overview(&self) -> connector_sdk::Result<connector_sdk::OverviewData> {
-        self.core
-            .info_overview(vec![connector_sdk::OverviewStat {
+        use connector_sdk::{AttentionItem, OverviewStat, OverviewTable};
+        let queues = self
+            .list_resources(None, PageRequest { limit: 100, cursor: None })
+            .await?
+            .items;
+        let mut total_wait = 0i64;
+        let mut total_active = 0i64;
+        let mut total_delayed = 0i64;
+        let mut total_failed = 0i64;
+        let mut total_completed = 0i64;
+        let mut rows = Vec::new();
+        let mut row_ids = Vec::new();
+        let mut row_hl = Vec::new();
+        let mut attention = Vec::new();
+
+        for q in &queues {
+            let get_len = |op: &str, suffix: &str| {
+                let mut cmd = redis::cmd(op);
+                cmd.arg(self.key(&q.name, suffix));
+                cmd
+            };
+            let wait = match self.core.query_value(&get_len("LLEN", "wait")).await {
+                Ok(Value::Int(i)) => i,
+                _ => 0,
+            };
+            let active = match self.core.query_value(&get_len("LLEN", "active")).await {
+                Ok(Value::Int(i)) => i,
+                _ => 0,
+            };
+            let delayed = match self.core.query_value(&get_len("ZCARD", "delayed")).await {
+                Ok(Value::Int(i)) => i,
+                _ => 0,
+            };
+            let failed = match self.core.query_value(&get_len("ZCARD", "failed")).await {
+                Ok(Value::Int(i)) => i,
+                _ => 0,
+            };
+            let completed = match self.core.query_value(&get_len("ZCARD", "completed")).await {
+                Ok(Value::Int(i)) => i,
+                _ => 0,
+            };
+            total_wait += wait;
+            total_active += active;
+            total_delayed += delayed;
+            total_failed += failed;
+            total_completed += completed;
+
+            if failed > 0 && attention.len() < 5 {
+                attention.push(AttentionItem {
+                    resource_id: Some(q.name.clone()),
+                    title: format!("BullMQ Queue '{}'", q.name),
+                    detail: format!("{failed} failed job(s), {wait} waiting"),
+                    severity: "error".into(),
+                    target_tab: Some("failures".into()),
+                });
+            }
+            row_ids.push(Some(q.name.clone()));
+            row_hl.push(if failed > 0 { Some("error".into()) } else { None });
+            rows.push(vec![
+                q.name.clone(),
+                wait.to_string(),
+                active.to_string(),
+                delayed.to_string(),
+                failed.to_string(),
+                completed.to_string(),
+            ]);
+        }
+
+        let extra = vec![
+            OverviewStat {
                 label: "BullMQ Prefix".into(),
                 value: self.prefix.clone(),
                 tone: Some("info".into()),
-            }])
-            .await
+            },
+            OverviewStat {
+                label: "Queues".into(),
+                value: queues.len().to_string(),
+                tone: None,
+            },
+            OverviewStat {
+                label: "Waiting".into(),
+                value: total_wait.to_string(),
+                tone: Some(if total_wait > 0 { "warn" } else { "ok" }.into()),
+            },
+            OverviewStat {
+                label: "Active".into(),
+                value: total_active.to_string(),
+                tone: None,
+            },
+            OverviewStat {
+                label: "Delayed".into(),
+                value: total_delayed.to_string(),
+                tone: None,
+            },
+            OverviewStat {
+                label: "Failed".into(),
+                value: total_failed.to_string(),
+                tone: Some(if total_failed > 0 { "error" } else { "ok" }.into()),
+            },
+            OverviewStat {
+                label: "Completed".into(),
+                value: total_completed.to_string(),
+                tone: None,
+            },
+        ];
+        let tables = if rows.is_empty() {
+            vec![]
+        } else {
+            vec![OverviewTable {
+                title: "BullMQ Queues".into(),
+                columns: vec![
+                    "Queue".into(),
+                    "Waiting".into(),
+                    "Active".into(),
+                    "Delayed".into(),
+                    "Failed".into(),
+                    "Completed".into(),
+                ],
+                rows,
+                row_resource_ids: row_ids,
+                row_highlights: row_hl,
+            }]
+        };
+        self.core.info_overview(extra, tables, attention).await
     }
 
     async fn disconnect(&self) -> connector_sdk::Result<()> {
