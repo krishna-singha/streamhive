@@ -196,6 +196,23 @@ export const api = {
       connectionId,
     }),
 
+  describeBroker: (connectionId: string, brokerId: string) =>
+    invoke<import("../types/streamhive").BrokerDetails>("describe_broker", {
+      connectionId,
+      brokerId,
+    }),
+
+  updateBrokerConfig: (
+    connectionId: string,
+    brokerId: string,
+    configs: Record<string, string>
+  ) =>
+    invoke<void>("update_broker_config", {
+      connectionId,
+      brokerId,
+      configs,
+    }),
+
   getTopology: (connectionId: string) =>
     invoke<Topology>("get_topology", { connectionId }),
 

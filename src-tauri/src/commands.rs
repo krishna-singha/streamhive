@@ -543,6 +543,34 @@ pub async fn list_consumer_groups(
 }
 
 #[tauri::command]
+pub async fn describe_broker(
+    state: State<'_, AppState>,
+    connection_id: String,
+    broker_id: String,
+) -> connector_sdk::Result<connector_sdk::BrokerDetails> {
+    let session = state.get_session(&connection_id)?;
+    with_timeout(REQUEST_TIMEOUT, session.connector.describe_broker(&broker_id)).await
+}
+
+#[tauri::command]
+pub async fn update_broker_config(
+    state: State<'_, AppState>,
+    connection_id: String,
+    broker_id: String,
+    configs: BTreeMap<String, String>,
+) -> connector_sdk::Result<()> {
+    let session = state.get_session(&connection_id)?;
+    if session.file.read_only {
+        return Err(ConnectorError::read_only("update_broker_config"));
+    }
+    with_timeout(
+        REQUEST_TIMEOUT,
+        session.connector.update_broker_config(&broker_id, configs),
+    )
+    .await
+}
+
+#[tauri::command]
 pub async fn get_topology(
     state: State<'_, AppState>,
     connection_id: String,

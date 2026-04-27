@@ -10,9 +10,11 @@ import {
   ShieldAlert,
 } from "lucide-react";
 import { api } from "../../api/client";
+import { ConfirmDialog } from "../../components/ConfirmDialog";
 import { extractErrorMessage, type MainTabId, useAppStore } from "../../stores/useAppStore";
 import type {
   AttentionItem,
+  BrokerDetails,
   ConnectedSessionInfo,
   ConnectionInfo,
   OverviewData,
@@ -21,13 +23,18 @@ import type {
 import { formatTimestamp } from "../../utils/payload";
 
 export function OverviewTab({ session }: { session: ConnectedSessionInfo }) {
-  const { resourcesByConn, selectResource, setActiveTab, setError } = useAppStore();
+  const { resourcesByConn, selectResource, setActiveTab, setError, setStatus } = useAppStore();
   const [overview, setOverview] = useState<OverviewData | null>(null);
   const [loadingOverview, setLoadingOverview] = useState(false);
   const [testResult, setTestResult] = useState<ConnectionInfo | null>(null);
   const [testing, setTesting] = useState(false);
   const [sortBy, setSortBy] = useState<Record<number, { col: number; asc: boolean }>>({});
   const [drilldown, setDrilldown] = useState<ResourceDetails | null>(null);
+  const [brokerDetails, setBrokerDetails] = useState<BrokerDetails | null>(null);
+  const [configFilter, setConfigFilter] = useState("");
+  const [editedConfigs, setEditedConfigs] = useState<Record<string, string>>({});
+  const [confirmSaveConfig, setConfirmSaveConfig] = useState(false);
+  const [savingConfig, setSavingConfig] = useState(false);
   const [loadingDrill, setLoadingDrill] = useState(false);
 
   const resources = resourcesByConn[session.connection_id] ?? [];
@@ -57,6 +64,8 @@ export function OverviewTab({ session }: { session: ConnectedSessionInfo }) {
 
   useEffect(() => {
     setDrilldown(null);
+    setBrokerDetails(null);
+    setEditedConfigs({});
     loadOverview();
   }, [session.connection_id]);
 
@@ -85,12 +94,41 @@ export function OverviewTab({ session }: { session: ConnectedSessionInfo }) {
     if (!resourceId) return;
     setLoadingDrill(true);
     try {
-      const details = await api.describeResource(session.connection_id, resourceId);
-      setDrilldown(details);
+      if (resourceId.startsWith("broker:")) {
+        setDrilldown(null);
+        const bd = await api.describeBroker(session.connection_id, resourceId);
+        setBrokerDetails(bd);
+        setEditedConfigs({});
+      } else {
+        setBrokerDetails(null);
+        const details = await api.describeResource(session.connection_id, resourceId);
+        setDrilldown(details);
+      }
     } catch (e) {
       setError(extractErrorMessage(e));
     } finally {
       setLoadingDrill(false);
+    }
+  };
+
+  const handleSaveBrokerConfigs = async () => {
+    if (!brokerDetails || Object.keys(editedConfigs).length === 0) return;
+    setConfirmSaveConfig(false);
+    setSavingConfig(true);
+    try {
+      await api.updateBrokerConfig(
+        session.connection_id,
+        brokerDetails.id,
+        editedConfigs
+      );
+      setStatus(`Updated ${Object.keys(editedConfigs).length} config(s) on Broker ${brokerDetails.id}`);
+      const refreshed = await api.describeBroker(session.connection_id, brokerDetails.id);
+      setBrokerDetails(refreshed);
+      setEditedConfigs({});
+    } catch (e) {
+      setError(extractErrorMessage(e));
+    } finally {
+      setSavingConfig(false);
     }
   };
 
@@ -318,6 +356,119 @@ export function OverviewTab({ session }: { session: ConnectedSessionInfo }) {
         );
       })}
 
+      {/* Broker Details & Config Editor */}
+      {brokerDetails && (
+        <div className="card" style={{ borderColor: "var(--accent)" }}>
+          <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: 10 }}>
+            <div>
+              <span style={{ fontWeight: 600, fontSize: 14 }}>
+                Broker {brokerDetails.id}
+              </span>
+              {brokerDetails.host && (
+                <span className="mono" style={{ color: "var(--text-muted)", marginLeft: 8, fontSize: 12 }}>
+                  {brokerDetails.host}:{brokerDetails.port ?? ""}
+                </span>
+              )}
+            </div>
+            <div style={{ display: "flex", gap: 6 }}>
+              {Object.keys(editedConfigs).length > 0 && (
+                <button
+                  className="btn btn-primary"
+                  disabled={session.read_only || savingConfig}
+                  onClick={() => setConfirmSaveConfig(true)}
+                >
+                  {savingConfig ? "Saving..." : `Save ${Object.keys(editedConfigs).length} Change(s)`}
+                </button>
+              )}
+              <button className="btn" onClick={() => setBrokerDetails(null)}>
+                Close
+              </button>
+            </div>
+          </div>
+
+          {Object.keys(brokerDetails.metrics).length > 0 && (
+            <div style={{ display: "flex", flexWrap: "wrap", gap: 8, marginBottom: 12 }}>
+              {Object.entries(brokerDetails.metrics).map(([k, v]) => (
+                <div key={k} className="badge badge-blue mono">
+                  {k}: {String(v)}
+                </div>
+              ))}
+            </div>
+          )}
+
+          <div style={{ marginBottom: 8, display: "flex", alignItems: "center", gap: 8 }}>
+            <input
+              className="input"
+              style={{ width: 260 }}
+              placeholder="Filter broker configs..."
+              value={configFilter}
+              onChange={(e) => setConfigFilter(e.target.value)}
+            />
+            <span style={{ fontSize: 11, color: "var(--text-muted)" }}>
+              {brokerDetails.configs.length} config entries
+            </span>
+          </div>
+
+          <div style={{ maxHeight: 320, overflow: "auto", border: "1px solid var(--border)", borderRadius: 5 }}>
+            <table style={{ width: "100%", borderCollapse: "collapse", fontSize: 12 }}>
+              <thead>
+                <tr style={{ borderBottom: "1px solid var(--border)", color: "var(--text-muted)", background: "var(--bg-elevated)" }}>
+                  <th style={{ textAlign: "left", padding: "6px 10px" }}>Config Name</th>
+                  <th style={{ textAlign: "left", padding: "6px 10px" }}>Value</th>
+                  <th style={{ textAlign: "left", padding: "6px 10px" }}>Source</th>
+                </tr>
+              </thead>
+              <tbody>
+                {brokerDetails.configs
+                  .filter((c) => !configFilter.trim() || c.name.toLowerCase().includes(configFilter.trim().toLowerCase()))
+                  .map((c) => {
+                    const isDirty = c.name in editedConfigs;
+                    const displayVal = isDirty ? editedConfigs[c.name] : (c.value ?? "");
+                    const editable = !c.is_read_only && !c.is_sensitive && !session.read_only;
+                    return (
+                      <tr key={c.name} style={{ borderBottom: "1px solid var(--border)" }}>
+                        <td className="mono" style={{ padding: "5px 10px" }}>{c.name}</td>
+                        <td style={{ padding: "4px 10px" }}>
+                          {editable ? (
+                            <input
+                              className="input mono"
+                              style={{
+                                width: "100%",
+                                padding: "3px 6px",
+                                borderColor: isDirty ? "var(--accent)" : undefined,
+                              }}
+                              value={displayVal}
+                              onChange={(e) => {
+                                const next = e.target.value;
+                                setEditedConfigs((prev) => {
+                                  const copy = { ...prev };
+                                  if (next === (c.value ?? "")) {
+                                    delete copy[c.name];
+                                  } else {
+                                    copy[c.name] = next;
+                                  }
+                                  return copy;
+                                });
+                              }}
+                            />
+                          ) : (
+                            <span className="mono" style={{ color: "var(--text-muted)" }}>
+                              {c.value ?? "—"}
+                            </span>
+                          )}
+                        </td>
+                        <td className="mono" style={{ padding: "5px 10px", color: "var(--text-muted)", fontSize: 11 }}>
+                          {c.source} {c.is_read_only ? "(read-only)" : ""}
+                        </td>
+                      </tr>
+                    );
+                  })}
+              </tbody>
+            </table>
+          </div>
+        </div>
+      )}
+
       {/* Row Drill-Down Panel */}
       {(loadingDrill || drilldown) && (
         <div className="card" style={{ borderColor: "var(--accent)" }}>
@@ -413,6 +564,17 @@ export function OverviewTab({ session }: { session: ConnectedSessionInfo }) {
           </span>
         </div>
       </div>
+
+      {confirmSaveConfig && brokerDetails && (
+        <ConfirmDialog
+          title={`Update Broker ${brokerDetails.id} Configs`}
+          description={`Apply ${Object.keys(editedConfigs).length} dynamic config change(s) to Broker ${brokerDetails.id}: ${Object.keys(editedConfigs).join(", ")}`}
+          confirmLabel="Apply Changes"
+          danger={false}
+          onConfirm={handleSaveBrokerConfigs}
+          onCancel={() => setConfirmSaveConfig(false)}
+        />
+      )}
     </div>
   );
 }

@@ -1,7 +1,8 @@
 use async_trait::async_trait;
 use connector_sdk::{
-    AttentionItem, BrowseCapability, BrowseMode, BrowseQuery, BrowseStart, Browser, CapabilitySet,
-    CompiledTailFilter, ConfigField, ConfigSchema, ConnectionInfo, Connector, ConnectorConfig,
+    AttentionItem, BrokerDetails, BrowseCapability, BrowseMode, BrowseQuery, BrowseStart, Browser,
+    CapabilitySet, CompiledTailFilter, ConfigEntry, ConfigField, ConfigSchema, ConnectionInfo,
+    Connector, ConnectorConfig,
     ConnectorError, ConnectorErrorKind, ConnectorFactory, ConnectorMetadata, ConsumerGroupSummary, CreateResource,
     FailedItem, FailedPage, FailureMapping, FailureStore, FailureStoreInfo, FieldKind,
     FilterCapability, Header, Health, ItemOutcome, ItemResult, Message, MessagePage,
@@ -12,7 +13,7 @@ use connector_sdk::{
     TopologyKind, TopologyProvider,
 };
 use rdkafka::{
-    admin::{AdminClient, AdminOptions, NewTopic, ResourceSpecifier, TopicReplication},
+    admin::{AdminClient, AdminOptions, AlterConfig, NewTopic, ResourceSpecifier, TopicReplication},
     client::DefaultClientContext,
     config::ClientConfig,
     consumer::{BaseConsumer, Consumer, StreamConsumer},
@@ -484,6 +485,7 @@ impl Connector for KafkaConnector {
             ];
 
             let mut rows = Vec::new();
+            let mut broker_ids: Vec<Option<String>> = Vec::new();
             for b in meta.brokers() {
                 let leaders = *leaders_per_broker.get(&b.id()).unwrap_or(&0);
                 let parts = *replicas_per_broker.get(&b.id()).unwrap_or(&0);
@@ -506,8 +508,11 @@ impl Connector for KafkaConnector {
                     parts.to_string(),
                     part_skew,
                 ]);
+                broker_ids.push(Some(format!("broker:{}", b.id())));
             }
-            rows.sort_by(|a, b| a[0].cmp(&b[0]));
+            let mut paired: Vec<_> = rows.into_iter().zip(broker_ids).collect();
+            paired.sort_by(|a, b| a.0[0].cmp(&b.0[0]));
+            let (rows, broker_ids): (Vec<_>, Vec<_>) = paired.into_iter().unzip();
 
             let tables = vec![OverviewTable {
                 title: "Brokers".into(),
@@ -521,7 +526,7 @@ impl Connector for KafkaConnector {
                     "Partitions Skew".into(),
                 ],
                 rows,
-                row_resource_ids: vec![],
+                row_resource_ids: broker_ids,
                 row_highlights: vec![],
             }];
 
@@ -624,6 +629,127 @@ impl Connector for KafkaConnector {
         })
         .await
         .map_err(|e| ConnectorError::new(ConnectorErrorKind::Other, e.to_string()))?
+    }
+
+    async fn describe_broker(&self, broker_id: &str) -> connector_sdk::Result<BrokerDetails> {
+        let raw_id = broker_id.strip_prefix("broker:").unwrap_or(broker_id);
+        let bid: i32 = raw_id.parse().map_err(|_| {
+            ConnectorError::new(
+                ConnectorErrorKind::InvalidRequest,
+                format!("Invalid Kafka broker ID '{broker_id}'"),
+            )
+        })?;
+
+        let consumer = self.standalone_consumer()?;
+        let (host, port, metrics) = tokio::task::spawn_blocking(move || {
+            let meta = consumer
+                .fetch_metadata(None, OP_TIMEOUT)
+                .map_err(|e| ConnectorError::new(ConnectorErrorKind::Broker, e.to_string()))?;
+            let broker = meta
+                .brokers()
+                .iter()
+                .find(|b| b.id() == bid)
+                .ok_or_else(|| {
+                    ConnectorError::new(
+                        ConnectorErrorKind::NotFound,
+                        format!("Broker {bid} not found"),
+                    )
+                })?;
+            let mut leaders = 0usize;
+            let mut replicas = 0usize;
+            let mut isr_count = 0usize;
+            for t in meta.topics() {
+                for p in t.partitions() {
+                    if p.leader() == bid {
+                        leaders += 1;
+                    }
+                    if p.replicas().contains(&bid) {
+                        replicas += 1;
+                    }
+                    if p.isr().contains(&bid) {
+                        isr_count += 1;
+                    }
+                }
+            }
+            let metrics = BTreeMap::from([
+                ("leaders".into(), serde_json::json!(leaders)),
+                ("online_partitions".into(), serde_json::json!(replicas)),
+                ("in_sync_replicas".into(), serde_json::json!(isr_count)),
+                ("total_brokers".into(), serde_json::json!(meta.brokers().len())),
+            ]);
+            Ok::<_, ConnectorError>((broker.host().to_string(), broker.port() as u16, metrics))
+        })
+        .await
+        .map_err(|e| ConnectorError::new(ConnectorErrorKind::Other, e.to_string()))??;
+
+        let cfgs = self
+            .admin
+            .describe_configs(
+                &[ResourceSpecifier::Broker(bid)],
+                &AdminOptions::new().request_timeout(Some(OP_TIMEOUT)),
+            )
+            .await
+            .map_err(|e| ConnectorError::new(ConnectorErrorKind::Broker, e.to_string()))?;
+
+        let mut configs = Vec::new();
+        if let Some(Ok(cfg_res)) = cfgs.into_iter().next() {
+            for e in cfg_res.entries {
+                configs.push(ConfigEntry {
+                    name: e.name,
+                    value: if e.is_sensitive {
+                        Some("••••••••".into())
+                    } else {
+                        e.value
+                    },
+                    source: format!("{:?}", e.source),
+                    is_read_only: e.is_read_only,
+                    is_sensitive: e.is_sensitive,
+                });
+            }
+            configs.sort_by(|a, b| a.name.cmp(&b.name));
+        }
+
+        Ok(BrokerDetails {
+            id: bid.to_string(),
+            host: Some(host),
+            port: Some(port),
+            metrics,
+            configs,
+        })
+    }
+
+    async fn update_broker_config(
+        &self,
+        broker_id: &str,
+        configs: BTreeMap<String, String>,
+    ) -> connector_sdk::Result<()> {
+        let raw_id = broker_id.strip_prefix("broker:").unwrap_or(broker_id);
+        let bid: i32 = raw_id.parse().map_err(|_| {
+            ConnectorError::new(
+                ConnectorErrorKind::InvalidRequest,
+                format!("Invalid Kafka broker ID '{broker_id}'"),
+            )
+        })?;
+
+        let mut alter = AlterConfig::new(ResourceSpecifier::Broker(bid));
+        for (k, v) in &configs {
+            alter = alter.set(k, v);
+        }
+        let res = self
+            .admin
+            .alter_configs(&[alter], &AdminOptions::new().request_timeout(Some(OP_TIMEOUT)))
+            .await
+            .map_err(|e| ConnectorError::new(ConnectorErrorKind::Broker, e.to_string()))?;
+
+        for r in res {
+            if let Err((_, code)) = r {
+                return Err(ConnectorError::new(
+                    ConnectorErrorKind::Broker,
+                    format!("Failed to alter broker config: {code}"),
+                ));
+            }
+        }
+        Ok(())
     }
 
     fn as_resource_discovery(&self) -> Option<&dyn ResourceDiscovery> {

@@ -124,6 +124,29 @@ pub struct ConsumerGroupSummary {
     pub members: usize,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ConfigEntry {
+    pub name: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub value: Option<String>,
+    pub source: String,
+    pub is_read_only: bool,
+    pub is_sensitive: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct BrokerDetails {
+    pub id: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub host: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub port: Option<u16>,
+    #[serde(default)]
+    pub metrics: BTreeMap<String, serde_json::Value>,
+    #[serde(default)]
+    pub configs: Vec<ConfigEntry>,
+}
+
 #[async_trait]
 pub trait ConnectorFactory: Send + Sync {
     fn kind(&self) -> &'static str;
@@ -185,6 +208,18 @@ pub trait Connector: Send + Sync {
 
     async fn list_consumer_groups(&self) -> Result<Vec<ConsumerGroupSummary>> {
         Ok(vec![])
+    }
+
+    async fn describe_broker(&self, _broker_id: &str) -> Result<BrokerDetails> {
+        Err(crate::error::ConnectorError::unsupported("describe_broker"))
+    }
+
+    async fn update_broker_config(
+        &self,
+        _broker_id: &str,
+        _configs: BTreeMap<String, String>,
+    ) -> Result<()> {
+        Err(crate::error::ConnectorError::unsupported("update_broker_config"))
     }
 
     fn as_resource_discovery(&self) -> Option<&dyn ResourceDiscovery> {

@@ -58,6 +58,8 @@ pub fn run() {
             commands::retry_failed_items,
             commands::get_overview,
             commands::list_consumer_groups,
+            commands::describe_broker,
+            commands::update_broker_config,
             commands::get_topology,
             commands::list_fixtures,
             commands::capture_fixture,

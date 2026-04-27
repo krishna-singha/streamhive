@@ -202,6 +202,22 @@ export interface ConsumerGroupSummary {
   members: number;
 }
 
+export interface ConfigEntry {
+  name: string;
+  value?: string | null;
+  source: string;
+  is_read_only: boolean;
+  is_sensitive: boolean;
+}
+
+export interface BrokerDetails {
+  id: string;
+  host?: string | null;
+  port?: number | null;
+  metrics: Record<string, unknown>;
+  configs: ConfigEntry[];
+}
+
 export type ResourceKind =
   | "topic"
   | "partition"
