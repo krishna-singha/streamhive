@@ -1,22 +1,47 @@
-import { useEffect, useState } from "react";
-import { Activity, ShieldAlert, CheckCircle2, RefreshCw } from "lucide-react";
+import { useEffect, useMemo, useState } from "react";
+import {
+  Activity,
+  AlertTriangle,
+  ArrowDown,
+  ArrowUp,
+  CheckCircle2,
+  Clock,
+  RefreshCw,
+  ShieldAlert,
+} from "lucide-react";
 import { api } from "../../api/client";
-import { extractErrorMessage, useAppStore } from "../../stores/useAppStore";
+import { extractErrorMessage, type MainTabId, useAppStore } from "../../stores/useAppStore";
 import type {
+  AttentionItem,
   ConnectedSessionInfo,
   ConnectionInfo,
   OverviewData,
+  ResourceDetails,
 } from "../../types/streamhive";
+import { formatTimestamp } from "../../utils/payload";
 
 export function OverviewTab({ session }: { session: ConnectedSessionInfo }) {
-  const { resourcesByConn, setError } = useAppStore();
+  const { resourcesByConn, selectResource, setActiveTab, setError } = useAppStore();
   const [overview, setOverview] = useState<OverviewData | null>(null);
   const [loadingOverview, setLoadingOverview] = useState(false);
   const [testResult, setTestResult] = useState<ConnectionInfo | null>(null);
   const [testing, setTesting] = useState(false);
+  const [sortBy, setSortBy] = useState<Record<number, { col: number; asc: boolean }>>({});
+  const [drilldown, setDrilldown] = useState<ResourceDetails | null>(null);
+  const [loadingDrill, setLoadingDrill] = useState(false);
 
   const resources = resourcesByConn[session.connection_id] ?? [];
   const caps = session.capabilities;
+
+  const resourceCountsByKind = useMemo(() => {
+    const counts: Record<string, number> = {};
+    for (const r of resources) {
+      counts[r.kind] = (counts[r.kind] ?? 0) + 1;
+    }
+    return Object.entries(counts)
+      .map(([k, v]) => `${v} ${k}(s)`)
+      .join(", ");
+  }, [resources]);
 
   const loadOverview = async () => {
     setLoadingOverview(true);
@@ -31,6 +56,7 @@ export function OverviewTab({ session }: { session: ConnectedSessionInfo }) {
   };
 
   useEffect(() => {
+    setDrilldown(null);
     loadOverview();
   }, [session.connection_id]);
 
@@ -46,15 +72,55 @@ export function OverviewTab({ session }: { session: ConnectedSessionInfo }) {
     }
   };
 
+  const handleAttentionClick = (item: AttentionItem) => {
+    if (item.resource_id) {
+      selectResource(item.resource_id);
+    }
+    if (item.target_tab === "messages" || item.target_tab === "failures") {
+      setActiveTab(item.target_tab as MainTabId);
+    }
+  };
+
+  const handleRowClick = async (resourceId?: string | null) => {
+    if (!resourceId) return;
+    setLoadingDrill(true);
+    try {
+      const details = await api.describeResource(session.connection_id, resourceId);
+      setDrilldown(details);
+    } catch (e) {
+      setError(extractErrorMessage(e));
+    } finally {
+      setLoadingDrill(false);
+    }
+  };
+
+  const toggleSort = (tableIdx: number, colIdx: number) => {
+    setSortBy((prev) => {
+      const cur = prev[tableIdx];
+      if (cur && cur.col === colIdx) {
+        return { ...prev, [tableIdx]: { col: colIdx, asc: !cur.asc } };
+      }
+      return { ...prev, [tableIdx]: { col: colIdx, asc: true } };
+    });
+  };
+
   return (
     <div className="tab-scroll">
-      <div className="card" style={{ display: "flex", justifyContent: "space-between", alignItems: "center" }}>
+      {/* Header + Freshness */}
+      <div className="card" style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 12, flexWrap: "wrap" }}>
         <div>
           <div style={{ fontSize: 16, fontWeight: 600 }}>{session.metadata.display_name}</div>
-          <div style={{ color: "var(--text-muted)", fontSize: 12 }}>
-            Kind: <span className="mono">{session.metadata.kind}</span>
-            {session.metadata.version ? ` • v${session.metadata.version}` : ""}
-            {` • ${resources.length} resource(s) discovered`}
+          <div style={{ color: "var(--text-muted)", fontSize: 12, display: "flex", alignItems: "center", gap: 10, flexWrap: "wrap", marginTop: 2 }}>
+            <span>
+              Kind: <span className="mono">{session.metadata.kind}</span>
+              {session.metadata.version ? ` • v${session.metadata.version}` : ""}
+            </span>
+            <span>• Discovered: {resourceCountsByKind || `${resources.length} resource(s)`}</span>
+            {overview && overview.refreshed_at_ms > 0 && (
+              <span style={{ display: "inline-flex", alignItems: "center", gap: 4 }}>
+                <Clock size={11} /> Last Refreshed: {formatTimestamp(overview.refreshed_at_ms)} ({overview.latency_ms} ms)
+              </span>
+            )}
           </div>
         </div>
         <div style={{ display: "flex", gap: 8, alignItems: "center" }}>
@@ -83,6 +149,45 @@ export function OverviewTab({ session }: { session: ConnectedSessionInfo }) {
         </div>
       )}
 
+      {/* Needs Attention */}
+      {overview && overview.attention.length > 0 && (
+        <div className="card" style={{ borderColor: "rgba(245, 158, 11, 0.4)" }}>
+          <div style={{ display: "flex", alignItems: "center", gap: 6, fontWeight: 600, color: "#fcd34d", marginBottom: 8 }}>
+            <AlertTriangle size={14} /> Needs Attention ({overview.attention.length})
+          </div>
+          <div style={{ display: "flex", flexDirection: "column", gap: 6 }}>
+            {overview.attention.map((item, idx) => (
+              <div
+                key={idx}
+                onClick={() => handleAttentionClick(item)}
+                style={{
+                  display: "flex",
+                  justifyContent: "space-between",
+                  alignItems: "center",
+                  padding: "7px 10px",
+                  borderRadius: 5,
+                  cursor: "pointer",
+                  background:
+                    item.severity === "error"
+                      ? "rgba(239, 68, 68, 0.1)"
+                      : "rgba(245, 158, 11, 0.08)",
+                  border: "1px solid var(--border)",
+                }}
+              >
+                <div>
+                  <span style={{ fontWeight: 600 }}>{item.title}</span>
+                  <span style={{ color: "var(--text-muted)", marginLeft: 8 }}>{item.detail}</span>
+                </div>
+                <span className={`badge ${item.severity === "error" ? "badge-red" : "badge-amber"}`}>
+                  {item.target_tab ? `Open ${item.target_tab} →` : item.severity}
+                </span>
+              </div>
+            ))}
+          </div>
+        </div>
+      )}
+
+      {/* Metric Cards */}
       {overview && overview.stats.length > 0 && (
         <div
           style={{
@@ -116,45 +221,166 @@ export function OverviewTab({ session }: { session: ConnectedSessionInfo }) {
         </div>
       )}
 
-      {overview?.tables.map((tbl, tIdx) => (
-        <div key={tIdx} className="card" style={{ padding: 0, overflow: "hidden" }}>
-          <div
-            style={{
-              padding: "9px 12px",
-              fontWeight: 600,
-              borderBottom: "1px solid var(--border)",
-              background: "var(--bg-elevated)",
-            }}
-          >
-            {tbl.title}
-          </div>
-          <div style={{ overflowX: "auto" }}>
-            <table style={{ width: "100%", borderCollapse: "collapse", fontSize: 12 }}>
-              <thead>
-                <tr style={{ borderBottom: "1px solid var(--border)", color: "var(--text-muted)" }}>
-                  {tbl.columns.map((col, cIdx) => (
-                    <th key={cIdx} style={{ textAlign: "left", padding: "7px 12px", fontWeight: 600 }}>
-                      {col}
-                    </th>
-                  ))}
-                </tr>
-              </thead>
-              <tbody>
-                {tbl.rows.map((row, rIdx) => (
-                  <tr key={rIdx} style={{ borderBottom: "1px solid var(--border)" }}>
-                    {row.map((cell, cIdx) => (
-                      <td key={cIdx} className="mono" style={{ padding: "7px 12px" }}>
-                        {cell}
-                      </td>
+      {/* Sortable Resource / Broker Tables */}
+      {overview?.tables.map((tbl, tIdx) => {
+        const sort = sortBy[tIdx];
+        const indexedRows = tbl.rows.map((row, origIdx) => ({
+          row,
+          resId: tbl.row_resource_ids?.[origIdx] ?? null,
+          hl: tbl.row_highlights?.[origIdx] ?? null,
+        }));
+        if (sort) {
+          indexedRows.sort((a, b) => {
+            const av = a.row[sort.col] ?? "";
+            const bv = b.row[sort.col] ?? "";
+            const an = Number(av.replace(/[%+,]/g, ""));
+            const bn = Number(bv.replace(/[%+,]/g, ""));
+            const cmp =
+              !Number.isNaN(an) && !Number.isNaN(bn) && av !== "" && bv !== ""
+                ? an - bn
+                : av.localeCompare(bv);
+            return sort.asc ? cmp : -cmp;
+          });
+        }
+        const clickable = indexedRows.some((r) => !!r.resId);
+
+        return (
+          <div key={tIdx} className="card" style={{ padding: 0, overflow: "hidden" }}>
+            <div
+              style={{
+                padding: "9px 12px",
+                fontWeight: 600,
+                borderBottom: "1px solid var(--border)",
+                background: "var(--bg-elevated)",
+                display: "flex",
+                justifyContent: "space-between",
+              }}
+            >
+              <span>{tbl.title}</span>
+              {clickable && (
+                <span style={{ fontSize: 11, color: "var(--text-muted)", fontWeight: 400 }}>
+                  Click a row to inspect details
+                </span>
+              )}
+            </div>
+            <div style={{ overflowX: "auto" }}>
+              <table style={{ width: "100%", borderCollapse: "collapse", fontSize: 12 }}>
+                <thead>
+                  <tr style={{ borderBottom: "1px solid var(--border)", color: "var(--text-muted)" }}>
+                    {tbl.columns.map((col, cIdx) => (
+                      <th
+                        key={cIdx}
+                        onClick={() => toggleSort(tIdx, cIdx)}
+                        style={{
+                          textAlign: "left",
+                          padding: "7px 12px",
+                          fontWeight: 600,
+                          cursor: "pointer",
+                          userSelect: "none",
+                        }}
+                      >
+                        <span style={{ display: "inline-flex", alignItems: "center", gap: 4 }}>
+                          {col}
+                          {sort?.col === cIdx &&
+                            (sort.asc ? <ArrowUp size={11} /> : <ArrowDown size={11} />)}
+                        </span>
+                      </th>
                     ))}
                   </tr>
-                ))}
-              </tbody>
-            </table>
+                </thead>
+                <tbody>
+                  {indexedRows.map(({ row, resId, hl }, rIdx) => (
+                    <tr
+                      key={rIdx}
+                      onClick={() => handleRowClick(resId)}
+                      style={{
+                        borderBottom: "1px solid var(--border)",
+                        cursor: resId ? "pointer" : "default",
+                        background:
+                          hl === "error"
+                            ? "rgba(239, 68, 68, 0.08)"
+                            : hl === "warn"
+                            ? "rgba(245, 158, 11, 0.08)"
+                            : undefined,
+                      }}
+                    >
+                      {row.map((cell, cIdx) => (
+                        <td key={cIdx} className="mono" style={{ padding: "7px 12px" }}>
+                          {cell}
+                        </td>
+                      ))}
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
           </div>
-        </div>
-      ))}
+        );
+      })}
 
+      {/* Row Drill-Down Panel */}
+      {(loadingDrill || drilldown) && (
+        <div className="card" style={{ borderColor: "var(--accent)" }}>
+          <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: 8 }}>
+            <span style={{ fontWeight: 600 }}>
+              {loadingDrill
+                ? "Loading resource details..."
+                : `Resource Details: ${drilldown?.resource.name} (${drilldown?.resource.kind})`}
+            </span>
+            <div style={{ display: "flex", gap: 6 }}>
+              {drilldown && (
+                <button
+                  className="btn btn-primary"
+                  onClick={() => {
+                    selectResource(drilldown.resource.id);
+                    setActiveTab("messages");
+                  }}
+                >
+                  Browse Messages →
+                </button>
+              )}
+              <button className="btn" onClick={() => setDrilldown(null)}>
+                Close
+              </button>
+            </div>
+          </div>
+          {drilldown && (
+            <div style={{ display: "flex", flexDirection: "column", gap: 10 }}>
+              {Object.keys(drilldown.attributes).length > 0 && (
+                <pre className="mono" style={{ margin: 0, fontSize: 12, color: "var(--text-muted)", maxHeight: 180, overflow: "auto" }}>
+                  {JSON.stringify(drilldown.attributes, null, 2)}
+                </pre>
+              )}
+              {drilldown.children.length > 0 && (
+                <div style={{ overflowX: "auto" }}>
+                  <table style={{ width: "100%", borderCollapse: "collapse", fontSize: 12 }}>
+                    <thead>
+                      <tr style={{ borderBottom: "1px solid var(--border)", color: "var(--text-muted)" }}>
+                        <th style={{ textAlign: "left", padding: "5px 8px" }}>Child</th>
+                        <th style={{ textAlign: "left", padding: "5px 8px" }}>Kind</th>
+                        <th style={{ textAlign: "left", padding: "5px 8px" }}>Metadata</th>
+                      </tr>
+                    </thead>
+                    <tbody>
+                      {drilldown.children.map((ch) => (
+                        <tr key={ch.id} style={{ borderBottom: "1px solid var(--border)" }}>
+                          <td className="mono" style={{ padding: "5px 8px" }}>{ch.name}</td>
+                          <td className="mono" style={{ padding: "5px 8px" }}>{ch.kind}</td>
+                          <td className="mono" style={{ padding: "5px 8px", color: "var(--text-muted)" }}>
+                            {JSON.stringify(ch.metadata)}
+                          </td>
+                        </tr>
+                      ))}
+                    </tbody>
+                  </table>
+                </div>
+              )}
+            </div>
+          )}
+        </div>
+      )}
+
+      {/* Advertised Capabilities */}
       <div className="card">
         <div style={{ fontWeight: 600, marginBottom: 8 }}>Advertised Capabilities</div>
         <div style={{ display: "flex", flexWrap: "wrap", gap: 6 }}>

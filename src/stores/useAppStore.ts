@@ -145,11 +145,18 @@ export const useAppStore = create<AppState>((set, get) => ({
 
   loadResources: async (connectionId) => {
     try {
-      const page = await api.listResources(connectionId, null, null, 200);
+      const all: Resource[] = [];
+      let cursor: string | null = null;
+      for (let i = 0; i < 10; i++) {
+        const page = await api.listResources(connectionId, null, cursor, 200);
+        all.push(...page.items);
+        if (!page.next_cursor || all.length >= 2000) break;
+        cursor = page.next_cursor;
+      }
       set((s) => ({
-        resourcesByConn: { ...s.resourcesByConn, [connectionId]: page.items },
+        resourcesByConn: { ...s.resourcesByConn, [connectionId]: all },
         selectedResourceId:
-          s.selectedResourceId ?? page.items[0]?.id ?? null,
+          s.selectedResourceId ?? all[0]?.id ?? null,
       }));
     } catch (e) {
       set({ errorBanner: extractErrorMessage(e) });

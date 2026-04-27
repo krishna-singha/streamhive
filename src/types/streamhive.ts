@@ -171,13 +171,26 @@ export interface OverviewStat {
   tone?: "ok" | "warn" | "error" | "info" | null;
 }
 
+export interface AttentionItem {
+  resource_id?: string | null;
+  title: string;
+  detail: string;
+  severity: "warn" | "error" | string;
+  target_tab?: "messages" | "failures" | string | null;
+}
+
 export interface OverviewTable {
   title: string;
   columns: string[];
   rows: string[][];
+  row_resource_ids?: (string | null)[];
+  row_highlights?: (string | null)[];
 }
 
 export interface OverviewData {
+  refreshed_at_ms: number;
+  latency_ms: number;
+  attention: AttentionItem[];
   stats: OverviewStat[];
   tables: OverviewTable[];
 }
