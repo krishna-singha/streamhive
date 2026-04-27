@@ -1,7 +1,7 @@
 import { useMemo, useState } from "react";
 import { Database, Info, Radio, RefreshCw, Send } from "lucide-react";
 import { api } from "../../api/client";
-import { ConfirmDialog } from "../../components/ConfirmDialog";
+import { ConfigTable } from "../../components/ConfigTable";
 import { extractErrorMessage, useAppStore } from "../../stores/useAppStore";
 import type { ConnectedSessionInfo, ResourceDetails } from "../../types/streamhive";
 
@@ -11,10 +11,6 @@ export function ResourcesTab({ session }: { session: ConnectedSessionInfo }) {
   const [filter, setFilter] = useState("");
   const [details, setDetails] = useState<ResourceDetails | null>(null);
   const [loadingDetails, setLoadingDetails] = useState(false);
-  const [configFilter, setConfigFilter] = useState("");
-  const [editedConfigs, setEditedConfigs] = useState<Record<string, string>>({});
-  const [confirmSave, setConfirmSave] = useState(false);
-  const [saving, setSaving] = useState(false);
 
   const resources = resourcesByConn[session.connection_id] ?? [];
   const filtered = useMemo(() => {
@@ -28,7 +24,6 @@ export function ResourcesTab({ session }: { session: ConnectedSessionInfo }) {
     try {
       const d = await api.describeResource(session.connection_id, id);
       setDetails(d);
-      setEditedConfigs({});
     } catch (e) {
       setError(extractErrorMessage(e));
     } finally {
@@ -36,23 +31,18 @@ export function ResourcesTab({ session }: { session: ConnectedSessionInfo }) {
     }
   };
 
-  const handleSaveConfigs = async () => {
-    if (!details || Object.keys(editedConfigs).length === 0) return;
-    setConfirmSave(false);
-    setSaving(true);
+  const handleSaveTopicConfig = async (name: string, newValue: string) => {
+    if (!details) return;
     try {
       const updated = await api.updateResource(
         session.connection_id,
         details.resource.id,
-        { configs: editedConfigs }
+        { configs: { [name]: newValue } }
       );
       setDetails(updated);
-      setEditedConfigs({});
-      setStatus(`Updated ${Object.keys(editedConfigs).length} config(s) on ${details.resource.name}`);
+      setStatus(`Updated '${name}' on ${details.resource.name}`);
     } catch (e) {
       setError(extractErrorMessage(e));
-    } finally {
-      setSaving(false);
     }
   };
 
@@ -149,20 +139,9 @@ export function ResourcesTab({ session }: { session: ConnectedSessionInfo }) {
               <span style={{ fontWeight: 600 }}>
                 {loadingDetails ? "Loading details..." : `${details?.resource.name} (${details?.resource.kind})`}
               </span>
-              <div style={{ display: "flex", gap: 6 }}>
-                {Object.keys(editedConfigs).length > 0 && (
-                  <button
-                    className="btn btn-primary"
-                    disabled={session.read_only || saving}
-                    onClick={() => setConfirmSave(true)}
-                  >
-                    {saving ? "Saving..." : `Save ${Object.keys(editedConfigs).length} Change(s)`}
-                  </button>
-                )}
-                <button className="btn" onClick={() => setDetails(null)}>
-                  Close
-                </button>
-              </div>
+              <button className="btn" onClick={() => setDetails(null)}>
+                Close
+              </button>
             </div>
 
             {details && (
@@ -197,94 +176,18 @@ export function ResourcesTab({ session }: { session: ConnectedSessionInfo }) {
                 )}
 
                 {details.configs && details.configs.length > 0 && (
-                  <div>
-                    <div style={{ marginBottom: 6, display: "flex", alignItems: "center", gap: 8 }}>
-                      <input
-                        className="input"
-                        style={{ width: 240 }}
-                        placeholder="Filter topic configs..."
-                        value={configFilter}
-                        onChange={(e) => setConfigFilter(e.target.value)}
-                      />
-                      <span style={{ fontSize: 11, color: "var(--text-muted)" }}>
-                        {details.configs.length} config entries
-                      </span>
-                    </div>
-                    <div style={{ maxHeight: 300, overflow: "auto", border: "1px solid var(--border)", borderRadius: 5 }}>
-                      <table style={{ width: "100%", borderCollapse: "collapse", fontSize: 12 }}>
-                        <thead>
-                          <tr style={{ borderBottom: "1px solid var(--border)", color: "var(--text-muted)", background: "var(--bg-elevated)" }}>
-                            <th style={{ textAlign: "left", padding: "6px 10px" }}>Config Name</th>
-                            <th style={{ textAlign: "left", padding: "6px 10px" }}>Value</th>
-                            <th style={{ textAlign: "left", padding: "6px 10px" }}>Source</th>
-                          </tr>
-                        </thead>
-                        <tbody>
-                          {details.configs
-                            .filter((c) => !configFilter.trim() || c.name.toLowerCase().includes(configFilter.trim().toLowerCase()))
-                            .map((c) => {
-                              const isDirty = c.name in editedConfigs;
-                              const displayVal = isDirty ? editedConfigs[c.name] : (c.value ?? "");
-                              const editable = !c.is_read_only && !c.is_sensitive && !session.read_only && session.capabilities.resource_update;
-                              return (
-                                <tr key={c.name} style={{ borderBottom: "1px solid var(--border)" }}>
-                                  <td className="mono" style={{ padding: "5px 10px" }}>{c.name}</td>
-                                  <td style={{ padding: "4px 10px" }}>
-                                    {editable ? (
-                                      <input
-                                        className="input mono"
-                                        style={{
-                                          width: "100%",
-                                          padding: "3px 6px",
-                                          borderColor: isDirty ? "var(--accent)" : undefined,
-                                        }}
-                                        value={displayVal}
-                                        onChange={(e) => {
-                                          const next = e.target.value;
-                                          setEditedConfigs((prev) => {
-                                            const copy = { ...prev };
-                                            if (next === (c.value ?? "")) {
-                                              delete copy[c.name];
-                                            } else {
-                                              copy[c.name] = next;
-                                            }
-                                            return copy;
-                                          });
-                                        }}
-                                      />
-                                    ) : (
-                                      <span className="mono" style={{ color: "var(--text-muted)" }}>
-                                        {c.value ?? "—"}
-                                      </span>
-                                    )}
-                                  </td>
-                                  <td className="mono" style={{ padding: "5px 10px", color: "var(--text-muted)", fontSize: 11 }}>
-                                    {c.source} {c.is_read_only ? "(read-only)" : ""}
-                                  </td>
-                                </tr>
-                              );
-                            })}
-                        </tbody>
-                      </table>
-                    </div>
-                  </div>
+                  <ConfigTable
+                    configs={details.configs}
+                    canEdit={!session.read_only && session.capabilities.resource_update}
+                    placeholder="Filter topic configs..."
+                    onSaveEntry={handleSaveTopicConfig}
+                  />
                 )}
               </>
             )}
           </div>
         )}
       </div>
-
-      {confirmSave && details && (
-        <ConfirmDialog
-          title={`Update ${details.resource.name} Configs`}
-          description={`Apply ${Object.keys(editedConfigs).length} config change(s): ${Object.keys(editedConfigs).join(", ")}`}
-          confirmLabel="Apply Changes"
-          danger={false}
-          onConfirm={handleSaveConfigs}
-          onCancel={() => setConfirmSave(false)}
-        />
-      )}
     </div>
   );
 }
