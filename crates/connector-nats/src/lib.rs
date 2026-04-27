@@ -387,6 +387,7 @@ impl ResourceDiscovery for NatsConnector {
                 ("subjects".into(), serde_json::json!(info.config.subjects)),
             ]),
             children: vec![],
+            configs: vec![],
         })
     }
 }

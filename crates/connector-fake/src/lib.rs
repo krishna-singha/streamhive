@@ -340,6 +340,7 @@ impl ResourceDiscovery for FakeConnector {
                 serde_json::json!(topic.messages.len()),
             )]),
             children: vec![],
+            configs: vec![],
         })
     }
 }

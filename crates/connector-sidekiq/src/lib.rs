@@ -290,6 +290,7 @@ impl ResourceDiscovery for SidekiqConnector {
             },
             attributes: BTreeMap::from([("size".into(), serde_json::json!(len))]),
             children: vec![],
+            configs: vec![],
         })
     }
 }

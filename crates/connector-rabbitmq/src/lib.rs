@@ -570,6 +570,7 @@ impl ResourceDiscovery for RabbitMqConnector {
             },
             attributes: BTreeMap::new(),
             children: vec![],
+            configs: vec![],
         })
     }
 }

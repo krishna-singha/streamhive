@@ -8,12 +8,15 @@ use connector_sdk::{
     FilterCapability, Header, Health, ItemOutcome, ItemResult, Message, MessagePage,
     MessagePosition, MessageRef, NewMessage, NodeRole, OverviewData, OverviewStat, OverviewTable, Page, PageRequest, PublishResult,
     Publisher, Resource, ResourceCreate, ResourceDelete, ResourceDetails, ResourceDiscovery,
-    ResourceId, ResourceKind, ResourcePage, RetryOptions, Secrets, StartPoint, StartPointKind,
-    TailCapability, TailEvent, TailHandle, TailMode, TailOptions, Tailer, Topology, TopologyNode,
-    TopologyKind, TopologyProvider,
+    ResourceId, ResourceKind, ResourcePage, ResourceUpdate, RetryOptions, Secrets, StartPoint,
+    StartPointKind, TailCapability, TailEvent, TailHandle, TailMode, TailOptions, Tailer,
+    Topology, TopologyKind, TopologyNode, TopologyProvider, UpdateResource,
 };
 use rdkafka::{
-    admin::{AdminClient, AdminOptions, AlterConfig, NewTopic, ResourceSpecifier, TopicReplication},
+    admin::{
+        AdminClient, AdminOptions, AlterConfig, ConfigSource, NewTopic, ResourceSpecifier,
+        TopicReplication,
+    },
     client::DefaultClientContext,
     config::ClientConfig,
     consumer::{BaseConsumer, Consumer, StreamConsumer},
@@ -268,7 +271,7 @@ impl Connector for KafkaConnector {
         CapabilitySet {
             resource_discovery: true,
             resource_create: true,
-            resource_update: false,
+            resource_update: true,
             resource_delete: true,
             resource_purge: false,
             publish: true,
@@ -731,8 +734,35 @@ impl Connector for KafkaConnector {
             )
         })?;
 
+        // Preserve existing dynamic broker overrides so AlterConfigs doesn't reset them
+        let mut merged = BTreeMap::new();
+        if let Ok(cfgs) = self
+            .admin
+            .describe_configs(
+                &[ResourceSpecifier::Broker(bid)],
+                &AdminOptions::new().request_timeout(Some(OP_TIMEOUT)),
+            )
+            .await
+        {
+            if let Some(Ok(cfg_res)) = cfgs.into_iter().next() {
+                for e in cfg_res.entries {
+                    if matches!(
+                        e.source,
+                        ConfigSource::DynamicBroker | ConfigSource::DynamicDefaultBroker
+                    ) {
+                        if let Some(v) = e.value {
+                            merged.insert(e.name, v);
+                        }
+                    }
+                }
+            }
+        }
+        for (k, v) in configs {
+            merged.insert(k, v);
+        }
+
         let mut alter = AlterConfig::new(ResourceSpecifier::Broker(bid));
-        for (k, v) in &configs {
+        for (k, v) in &merged {
             alter = alter.set(k, v);
         }
         let res = self
@@ -756,6 +786,9 @@ impl Connector for KafkaConnector {
         Some(self)
     }
     fn as_resource_create(&self) -> Option<&dyn ResourceCreate> {
+        Some(self)
+    }
+    fn as_resource_update(&self) -> Option<&dyn ResourceUpdate> {
         Some(self)
     }
     fn as_resource_delete(&self) -> Option<&dyn ResourceDelete> {
@@ -837,9 +870,10 @@ impl ResourceDiscovery for KafkaConnector {
     async fn describe(&self, id: &ResourceId) -> connector_sdk::Result<ResourceDetails> {
         let consumer = self.standalone_consumer()?;
         let topic_name = id.as_str().to_string();
-        tokio::task::spawn_blocking(move || {
+        let tname_clone = topic_name.clone();
+        let mut details = tokio::task::spawn_blocking(move || {
             let meta = consumer
-                .fetch_metadata(Some(&topic_name), OP_TIMEOUT)
+                .fetch_metadata(Some(&tname_clone), OP_TIMEOUT)
                 .map_err(|e| ConnectorError::new(ConnectorErrorKind::Broker, e.to_string()))?;
             let topic = meta
                 .topics()
@@ -850,13 +884,13 @@ impl ResourceDiscovery for KafkaConnector {
                 .iter()
                 .map(|p| {
                     let (low, high) = consumer
-                        .fetch_watermarks(&topic_name, p.id(), OP_TIMEOUT)
+                        .fetch_watermarks(&tname_clone, p.id(), OP_TIMEOUT)
                         .unwrap_or((0, 0));
                     Resource {
-                        id: ResourceId::new(format!("{topic_name}:{}", p.id())),
+                        id: ResourceId::new(format!("{tname_clone}:{}", p.id())),
                         kind: ResourceKind::Partition,
                         name: format!("partition-{}", p.id()),
-                        parent: Some(ResourceId::new(&topic_name)),
+                        parent: Some(ResourceId::new(&tname_clone)),
                         metadata: BTreeMap::from([
                             ("leader".into(), serde_json::json!(p.leader())),
                             ("replicas".into(), serde_json::json!(p.replicas())),
@@ -867,11 +901,11 @@ impl ResourceDiscovery for KafkaConnector {
                     }
                 })
                 .collect();
-            Ok(ResourceDetails {
+            Ok::<_, ConnectorError>(ResourceDetails {
                 resource: Resource {
-                    id: ResourceId::new(&topic_name),
+                    id: ResourceId::new(&tname_clone),
                     kind: ResourceKind::Topic,
-                    name: topic_name.clone(),
+                    name: tname_clone.clone(),
                     parent: None,
                     metadata: BTreeMap::from([(
                         "partitions".into(),
@@ -880,10 +914,104 @@ impl ResourceDiscovery for KafkaConnector {
                 },
                 attributes: BTreeMap::new(),
                 children,
+                configs: vec![],
             })
         })
         .await
-        .map_err(|e| ConnectorError::new(ConnectorErrorKind::Other, e.to_string()))?
+        .map_err(|e| ConnectorError::new(ConnectorErrorKind::Other, e.to_string()))??;
+
+        if let Ok(cfgs) = self
+            .admin
+            .describe_configs(
+                &[ResourceSpecifier::Topic(&topic_name)],
+                &AdminOptions::new().request_timeout(Some(OP_TIMEOUT)),
+            )
+            .await
+        {
+            if let Some(Ok(cfg_res)) = cfgs.into_iter().next() {
+                let mut entries: Vec<ConfigEntry> = cfg_res
+                    .entries
+                    .into_iter()
+                    .map(|e| ConfigEntry {
+                        name: e.name,
+                        value: if e.is_sensitive {
+                            Some("••••••••".into())
+                        } else {
+                            e.value
+                        },
+                        source: format!("{:?}", e.source),
+                        is_read_only: e.is_read_only,
+                        is_sensitive: e.is_sensitive,
+                    })
+                    .collect();
+                entries.sort_by(|a, b| a.name.cmp(&b.name));
+                details.configs = entries;
+            }
+        }
+        Ok(details)
+    }
+}
+
+#[async_trait]
+impl ResourceUpdate for KafkaConnector {
+    async fn update(
+        &self,
+        id: &ResourceId,
+        request: UpdateResource,
+    ) -> connector_sdk::Result<ResourceDetails> {
+        let Some(cfg_obj) = request.options.get("configs").and_then(|v| v.as_object()) else {
+            return Err(ConnectorError::new(
+                ConnectorErrorKind::InvalidRequest,
+                "Expected options.configs map",
+            ));
+        };
+
+        let mut merged = BTreeMap::new();
+        if let Ok(cfgs) = self
+            .admin
+            .describe_configs(
+                &[ResourceSpecifier::Topic(id.as_str())],
+                &AdminOptions::new().request_timeout(Some(OP_TIMEOUT)),
+            )
+            .await
+        {
+            if let Some(Ok(cfg_res)) = cfgs.into_iter().next() {
+                for e in cfg_res.entries {
+                    if matches!(e.source, ConfigSource::DynamicTopic) {
+                        if let Some(v) = e.value {
+                            merged.insert(e.name, v);
+                        }
+                    }
+                }
+            }
+        }
+        for (k, v) in cfg_obj {
+            if let Some(s) = v.as_str() {
+                merged.insert(k.clone(), s.to_string());
+            } else {
+                merged.insert(k.clone(), v.to_string());
+            }
+        }
+
+        let mut alter = AlterConfig::new(ResourceSpecifier::Topic(id.as_str()));
+        for (k, v) in &merged {
+            alter = alter.set(k, v);
+        }
+        let res = self
+            .admin
+            .alter_configs(&[alter], &AdminOptions::new().request_timeout(Some(OP_TIMEOUT)))
+            .await
+            .map_err(|e| ConnectorError::new(ConnectorErrorKind::Broker, e.to_string()))?;
+
+        for r in res {
+            if let Err((_, code)) = r {
+                return Err(ConnectorError::new(
+                    ConnectorErrorKind::Broker,
+                    format!("Failed to alter topic config: {code}"),
+                ));
+            }
+        }
+        self.describe(id).await
     }
 }
 

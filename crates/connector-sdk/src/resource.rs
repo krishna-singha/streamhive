@@ -60,12 +60,24 @@ pub struct Resource {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ConfigEntry {
+    pub name: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub value: Option<String>,
+    pub source: String,
+    pub is_read_only: bool,
+    pub is_sensitive: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ResourceDetails {
     pub resource: Resource,
     #[serde(default)]
     pub attributes: Metadata,
     #[serde(default)]
     pub children: Vec<Resource>,
+    #[serde(default)]
+    pub configs: Vec<ConfigEntry>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

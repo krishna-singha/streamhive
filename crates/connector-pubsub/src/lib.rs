@@ -405,6 +405,7 @@ impl ResourceDiscovery for PubSubConnector {
             },
             attributes: BTreeMap::new(),
             children: vec![],
+            configs: vec![],
         })
     }
 }

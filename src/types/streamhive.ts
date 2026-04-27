@@ -247,6 +247,7 @@ export interface ResourceDetails {
   resource: Resource;
   attributes: Record<string, unknown>;
   children: Resource[];
+  configs?: ConfigEntry[];
 }
 
 export interface Page<T> {

@@ -86,6 +86,17 @@ export const api = {
       request: { options: {}, ...request },
     }),
 
+  updateResource: (
+    connectionId: string,
+    id: string,
+    options: Record<string, unknown>
+  ) =>
+    invoke<ResourceDetails>("update_resource", {
+      connectionId,
+      id,
+      request: { options },
+    }),
+
   deleteResource: (connectionId: string, id: string) =>
     invoke<void>("delete_resource", { connectionId, id }),
 

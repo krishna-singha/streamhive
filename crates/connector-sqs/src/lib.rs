@@ -388,6 +388,7 @@ impl ResourceDiscovery for SqsConnector {
             },
             attributes: attrs,
             children: vec![],
+            configs: vec![],
         })
     }
 }

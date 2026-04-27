@@ -390,6 +390,7 @@ impl ResourceDiscovery for BullMqConnector {
                 ("failed".into(), serde_json::json!(fail_len)),
             ]),
             children: vec![],
+            configs: vec![],
         })
     }
 }

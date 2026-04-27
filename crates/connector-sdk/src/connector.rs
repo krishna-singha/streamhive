@@ -5,7 +5,10 @@ use crate::{
     failure::FailureStore,
     pagination::{PageRequest, ResourcePage},
     publish::Publisher,
-    resource::{CreateResource, Metadata, Resource, ResourceDetails, ResourceId, UpdateResource},
+    resource::{
+        ConfigEntry, CreateResource, Metadata, Resource, ResourceDetails, ResourceId,
+        UpdateResource,
+    },
     tail::Tailer,
     topology::TopologyProvider,
 };
@@ -122,16 +125,6 @@ pub struct ConsumerGroupSummary {
     pub state: String,
     pub protocol_type: String,
     pub members: usize,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct ConfigEntry {
-    pub name: String,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub value: Option<String>,
-    pub source: String,
-    pub is_read_only: bool,
-    pub is_sensitive: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

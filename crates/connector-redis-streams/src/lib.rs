@@ -256,6 +256,7 @@ impl ResourceDiscovery for RedisStreamsConnector {
             },
             attributes: BTreeMap::from([("length".into(), serde_json::json!(len))]),
             children: vec![],
+            configs: vec![],
         })
     }
 }
