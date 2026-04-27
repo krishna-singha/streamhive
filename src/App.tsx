@@ -12,7 +12,6 @@ import {
   Play,
   Plus,
   Radio,
-  RefreshCw,
   Send,
   ShieldAlert,
   Square,
@@ -32,7 +31,6 @@ import { ResourcesTab } from "./features/resources/ResourcesTab";
 import { TailTab } from "./features/tail/TailTab";
 import { TopologyTab } from "./features/topology/TopologyTab";
 import { extractErrorMessage, type MainTabId, useAppStore } from "./stores/useAppStore";
-import type { ResourceKind } from "./types/streamhive";
 
 export function App() {
   const {
@@ -40,8 +38,6 @@ export function App() {
     connections,
     sessions,
     activeConnectionId,
-    resourcesByConn,
-    selectedResourceId,
     activeTab,
     errorBanner,
     statusMessage,
@@ -52,7 +48,6 @@ export function App() {
     connect,
     disconnect,
     loadResources,
-    selectResource,
     setActiveTab,
     setError,
     setStatus,
@@ -60,9 +55,6 @@ export function App() {
     openEditConnection,
   } = useAppStore();
 
-  const [resourceFilter, setResourceFilter] = useState("");
-  const [newResourceName, setNewResourceName] = useState("");
-  const [showNewResource, setShowNewResource] = useState(false);
   const [confirmAction, setConfirmAction] = useState<{
     type: "delete-conn" | "delete-res" | "purge-res";
     id: string;
@@ -75,13 +67,6 @@ export function App() {
 
   const activeConn = connections.find((c) => c.id === activeConnectionId) ?? null;
   const activeSession = activeConnectionId ? sessions[activeConnectionId] ?? null : null;
-  const resources = activeConnectionId ? resourcesByConn[activeConnectionId] ?? [] : [];
-
-  const filteredResources = useMemo(() => {
-    const q = resourceFilter.trim().toLowerCase();
-    if (!q) return resources;
-    return resources.filter((r) => r.name.toLowerCase().includes(q));
-  }, [resources, resourceFilter]);
 
   const resourceNavLabel = useMemo(() => {
     const kind = activeSession?.metadata.kind;
@@ -123,28 +108,6 @@ export function App() {
     }
     return tabs;
   }, [activeSession, resourceNavLabel]);
-
-  const handleCreateResource = async () => {
-    if (!activeSession || !newResourceName.trim()) return;
-    const defaultKind: ResourceKind =
-      activeSession.metadata.kind === "kafka" || activeSession.metadata.kind === "fake"
-        ? "topic"
-        : activeSession.metadata.kind === "redis_streams"
-        ? "stream"
-        : "queue";
-    try {
-      await api.createResource(activeSession.connection_id, {
-        kind: defaultKind,
-        name: newResourceName.trim(),
-      });
-      setNewResourceName("");
-      setShowNewResource(false);
-      await loadResources(activeSession.connection_id);
-      setStatus("Resource created");
-    } catch (e) {
-      setError(extractErrorMessage(e));
-    }
-  };
 
   const handleConfirm = async () => {
     if (!confirmAction) return;
@@ -277,11 +240,11 @@ export function App() {
 
         {/* Left Sidebar Views Navigation */}
         {activeSession && (
-          <div className="sidebar-section" style={{ borderTop: "1px solid var(--border)" }}>
+          <div className="sidebar-section grow">
             <div className="sidebar-header">
               <span>Views</span>
             </div>
-            <div className="sidebar-list">
+            <div className="sidebar-list" style={{ flex: 1 }}>
               {availableTabs.map((t) => (
                 <div
                   key={t.id}
@@ -297,124 +260,6 @@ export function App() {
             </div>
           </div>
         )}
-
-        <div className="sidebar-section grow">
-          <div className="sidebar-header">
-            <span>{resourceNavLabel} ({resources.length})</span>
-            {activeSession && (
-              <div style={{ display: "flex", gap: 2 }}>
-                {activeSession.capabilities.resource_create && !activeSession.read_only && (
-                  <button
-                    className="btn-icon"
-                    title="Create Resource"
-                    onClick={() => setShowNewResource((v) => !v)}
-                  >
-                    <Plus size={13} />
-                  </button>
-                )}
-                <button
-                  className="btn-icon"
-                  title="Refresh Resources"
-                  onClick={() => loadResources(activeSession.connection_id)}
-                >
-                  <RefreshCw size={12} />
-                </button>
-              </div>
-            )}
-          </div>
-
-          {activeSession && (
-            <div style={{ padding: "6px 6px 2px" }}>
-              <input
-                className="input"
-                style={{ width: "100%", padding: "4px 7px", fontSize: 12 }}
-                placeholder="Filter resources..."
-                value={resourceFilter}
-                onChange={(e) => setResourceFilter(e.target.value)}
-              />
-            </div>
-          )}
-
-          {showNewResource && activeSession && (
-            <div style={{ padding: 6, display: "flex", gap: 4 }}>
-              <input
-                className="input mono"
-                style={{ flex: 1, minWidth: 0 }}
-                placeholder="resource-name"
-                value={newResourceName}
-                onChange={(e) => setNewResourceName(e.target.value)}
-              />
-              <button className="btn btn-primary" onClick={handleCreateResource}>
-                Add
-              </button>
-            </div>
-          )}
-
-          <div className="sidebar-list" style={{ flex: 1 }}>
-            {!activeSession ? (
-              <div style={{ padding: 10, fontSize: 12, color: "var(--text-dim)" }}>
-                Connect to browse resources.
-              </div>
-            ) : (
-              filteredResources.map((res) => (
-                <div
-                  key={res.id}
-                  className={`tree-row ${selectedResourceId === res.id ? "active" : ""}`}
-                  onClick={() => {
-                    selectResource(res.id);
-                    if (activeTab === "overview" || activeTab === "resources" || activeTab === "consumers" || activeTab === "topology") {
-                      if (activeSession.capabilities.browse) setActiveTab("messages");
-                    }
-                  }}
-                >
-                  <div className="tree-row-left">
-                    <span className="badge" style={{ fontSize: 10 }}>
-                      {res.kind}
-                    </span>
-                    <span className="mono truncate">{res.name}</span>
-                  </div>
-                  {!activeSession.read_only && (
-                    <div
-                      style={{ display: "flex", gap: 2 }}
-                      onClick={(e) => e.stopPropagation()}
-                    >
-                      {activeSession.capabilities.resource_purge && (
-                        <button
-                          className="btn-icon"
-                          title="Purge"
-                          onClick={() =>
-                            setConfirmAction({
-                              type: "purge-res",
-                              id: res.id,
-                              name: res.name,
-                            })
-                          }
-                        >
-                          <Trash2 size={11} color="#fcd34d" />
-                        </button>
-                      )}
-                      {activeSession.capabilities.resource_delete && (
-                        <button
-                          className="btn-icon"
-                          title="Delete"
-                          onClick={() =>
-                            setConfirmAction({
-                              type: "delete-res",
-                              id: res.id,
-                              name: res.name,
-                            })
-                          }
-                        >
-                          <Trash2 size={11} color="#fca5a5" />
-                        </button>
-                      )}
-                    </div>
-                  )}
-                </div>
-              ))
-            )}
-          </div>
-        </div>
       </aside>
 
       {/* Main Editor / Inspector Area */}

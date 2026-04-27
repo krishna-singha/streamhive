@@ -509,7 +509,7 @@ impl Connector for KafkaConnector {
             }
             rows.sort_by(|a, b| a[0].cmp(&b[0]));
 
-            let mut tables = vec![OverviewTable {
+            let tables = vec![OverviewTable {
                 title: "Brokers".into(),
                 columns: vec![
                     "Broker ID".into(),
@@ -524,25 +524,8 @@ impl Connector for KafkaConnector {
                 row_resource_ids: vec![],
                 row_highlights: vec![],
             }];
-            if !top_topics.is_empty() {
-                let row_ids = top_topics.iter().map(|(_, n, _, _)| Some(n.clone())).collect();
-                let row_hl = top_topics.iter().map(|(_, _, _, h)| h.clone()).collect();
-                let t_rows = top_topics.into_iter().map(|(_, _, r, _)| r).collect();
-                tables.push(OverviewTable {
-                    title: "Topics".into(),
-                    columns: vec![
-                        "Topic".into(),
-                        "Partitions".into(),
-                        "Replication".into(),
-                        "Offline".into(),
-                        "URP".into(),
-                        "Mapped DLQ".into(),
-                    ],
-                    rows: t_rows,
-                    row_resource_ids: row_ids,
-                    row_highlights: row_hl,
-                });
-            }
+
+            let _ = top_topics;
 
             Ok::<_, ConnectorError>((stats, tables, attention, first_broker_id))
         })
