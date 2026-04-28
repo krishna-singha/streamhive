@@ -839,16 +839,21 @@ impl ResourceDiscovery for KafkaConnector {
             let mut items: Vec<Resource> = meta
                 .topics()
                 .iter()
-                .filter(|t| !t.name().starts_with("__"))
                 .map(|t| Resource {
                     id: ResourceId::new(t.name()),
                     kind: ResourceKind::Topic,
                     name: t.name().to_string(),
                     parent: None,
-                    metadata: BTreeMap::from([(
-                        "partitions".into(),
-                        serde_json::json!(t.partitions().len()),
-                    )]),
+                    metadata: BTreeMap::from([
+                        (
+                            "partitions".into(),
+                            serde_json::json!(t.partitions().len()),
+                        ),
+                        (
+                            "internal".into(),
+                            serde_json::json!(t.name().starts_with("__")),
+                        ),
+                    ]),
                 })
                 .collect();
             items.sort_by(|a, b| a.name.cmp(&b.name));
