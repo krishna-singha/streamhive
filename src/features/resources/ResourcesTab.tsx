@@ -23,6 +23,7 @@ export function ResourcesTab({ session }: { session: ConnectedSessionInfo }) {
   const [details, setDetails] = useState<ResourceDetails | null>(null);
   const [loadingDetails, setLoadingDetails] = useState(false);
   const [openMenuId, setOpenMenuId] = useState<string | null>(null);
+  const [openPartMenuId, setOpenPartMenuId] = useState<string | null>(null);
   const [confirmAction, setConfirmAction] = useState<{
     type: "delete" | "purge" | "recreate";
     resource: Resource;
@@ -84,6 +85,9 @@ export function ResourcesTab({ session }: { session: ConnectedSessionInfo }) {
       } else if (type === "purge") {
         await api.purgeResource(session.connection_id, resource.id);
         setStatus(`Cleared messages in '${resource.name}'`);
+        if (details) {
+          await handleDescribe(details.resource.id);
+        }
       } else if (type === "recreate") {
         const partitions = Number(resource.metadata?.partitions) || 1;
         await api.deleteResource(session.connection_id, resource.id);
@@ -109,7 +113,10 @@ export function ResourcesTab({ session }: { session: ConnectedSessionInfo }) {
     }, 0);
 
     return (
-      <div style={{ display: "flex", flexDirection: "column", flex: 1, minHeight: 0 }}>
+      <div
+        style={{ display: "flex", flexDirection: "column", flex: 1, minHeight: 0 }}
+        onClick={() => openPartMenuId && setOpenPartMenuId(null)}
+      >
         <div className="toolbar">
           <button
             className="btn"
@@ -208,7 +215,7 @@ export function ResourcesTab({ session }: { session: ConnectedSessionInfo }) {
               )}
 
               {details.children.length > 0 && (
-                <div className="card" style={{ padding: 0, overflow: "hidden" }}>
+                <div className="card" style={{ padding: 0, overflow: "visible" }}>
                   <div
                     style={{
                       padding: "8px 12px",
@@ -229,58 +236,124 @@ export function ResourcesTab({ session }: { session: ConnectedSessionInfo }) {
                           <th style={{ textAlign: "left", padding: "6px 12px" }}>ISR</th>
                           <th style={{ textAlign: "left", padding: "6px 12px" }}>Earliest Offset</th>
                           <th style={{ textAlign: "left", padding: "6px 12px" }}>Latest Offset</th>
+                          <th style={{ textAlign: "right", padding: "6px 12px", width: 48 }}></th>
                         </tr>
                       </thead>
                       <tbody>
-                        {details.children.map((ch) => (
-                          <tr key={ch.id} style={{ borderBottom: "1px solid var(--border)" }}>
-                            <td className="mono" style={{ padding: "6px 12px" }}>{ch.name}</td>
-                            <td className="mono" style={{ padding: "6px 12px" }}>
-                              {ch.metadata?.leader != null ? String(ch.metadata.leader) : "—"}
-                            </td>
-                            <td className="mono" style={{ padding: "6px 12px" }}>
-                              {ch.metadata?.replicas ? JSON.stringify(ch.metadata.replicas) : "—"}
-                            </td>
-                            <td className="mono" style={{ padding: "6px 12px" }}>
-                              {ch.metadata?.isr ? JSON.stringify(ch.metadata.isr) : "—"}
-                            </td>
-                            <td className="mono" style={{ padding: "6px 12px" }}>
-                              {ch.metadata?.earliest_offset != null ? String(ch.metadata.earliest_offset) : "—"}
-                            </td>
-                            <td className="mono" style={{ padding: "6px 12px" }}>
-                              {ch.metadata?.latest_offset != null ? String(ch.metadata.latest_offset) : "—"}
-                            </td>
-                          </tr>
-                        ))}
+                        {details.children.map((ch) => {
+                          const canPurgePart =
+                            !isInternal(details.resource) &&
+                            session.capabilities.resource_purge &&
+                            !session.read_only;
+                          return (
+                            <tr key={ch.id} style={{ borderBottom: "1px solid var(--border)" }}>
+                              <td className="mono" style={{ padding: "6px 12px" }}>{ch.name}</td>
+                              <td className="mono" style={{ padding: "6px 12px" }}>
+                                {ch.metadata?.leader != null ? String(ch.metadata.leader) : "—"}
+                              </td>
+                              <td className="mono" style={{ padding: "6px 12px" }}>
+                                {ch.metadata?.replicas ? JSON.stringify(ch.metadata.replicas) : "—"}
+                              </td>
+                              <td className="mono" style={{ padding: "6px 12px" }}>
+                                {ch.metadata?.isr ? JSON.stringify(ch.metadata.isr) : "—"}
+                              </td>
+                              <td className="mono" style={{ padding: "6px 12px" }}>
+                                {ch.metadata?.earliest_offset != null ? String(ch.metadata.earliest_offset) : "—"}
+                              </td>
+                              <td className="mono" style={{ padding: "6px 12px" }}>
+                                {ch.metadata?.latest_offset != null ? String(ch.metadata.latest_offset) : "—"}
+                              </td>
+                              <td
+                                style={{ padding: "4px 10px", textAlign: "right", position: "relative" }}
+                                onClick={(e) => e.stopPropagation()}
+                              >
+                                {canPurgePart && (
+                                  <>
+                                    <button
+                                      className="btn-icon"
+                                      title="Partition Actions"
+                                      onClick={() =>
+                                        setOpenPartMenuId((cur) => (cur === ch.id ? null : ch.id))
+                                      }
+                                    >
+                                      <MoreVertical size={14} />
+                                    </button>
+                                    {openPartMenuId === ch.id && (
+                                      <div
+                                        style={{
+                                          position: "absolute",
+                                          right: 10,
+                                          top: 26,
+                                          zIndex: 30,
+                                          minWidth: 165,
+                                          background: "var(--bg-elevated)",
+                                          border: "1px solid var(--border-strong)",
+                                          borderRadius: 6,
+                                          padding: 4,
+                                          boxShadow: "0 10px 25px rgba(0,0,0,0.45)",
+                                          textAlign: "left",
+                                        }}
+                                      >
+                                        <button
+                                          className="tree-row"
+                                          style={{ border: "none", background: "transparent", width: "100%", color: "#fcd34d" }}
+                                          onClick={() => {
+                                            setOpenPartMenuId(null);
+                                            setConfirmAction({ type: "purge", resource: ch });
+                                          }}
+                                        >
+                                          <span className="tree-row-left">
+                                            <Trash2 size={12} /> Clear Messages
+                                          </span>
+                                        </button>
+                                      </div>
+                                    )}
+                                  </>
+                                )}
+                              </td>
+                            </tr>
+                          );
+                        })}
                       </tbody>
                     </table>
                   </div>
                 </div>
               )}
 
-              {details.configs && details.configs.length > 0 && (
-                <div className="card">
-                  <div style={{ fontWeight: 600, fontSize: 13, marginBottom: 8 }}>
-                    Topic Configs
+                {details.configs && details.configs.length > 0 && (
+                  <div className="card">
+                    <div style={{ fontWeight: 600, fontSize: 13, marginBottom: 8 }}>
+                      Topic Configs
+                    </div>
+                    <ConfigTable
+                      configs={details.configs}
+                      canEdit={
+                        !isInternal(details.resource) &&
+                        !session.read_only &&
+                        session.capabilities.resource_update
+                      }
+                      placeholder="Filter topic configs..."
+                      onSaveEntry={handleSaveTopicConfig}
+                    />
                   </div>
-                  <ConfigTable
-                    configs={details.configs}
-                    canEdit={
-                      !isInternal(details.resource) &&
-                      !session.read_only &&
-                      session.capabilities.resource_update
-                    }
-                    placeholder="Filter topic configs..."
-                    onSaveEntry={handleSaveTopicConfig}
-                  />
-                </div>
-              )}
-            </>
-          ) : null}
+                )}
+              </>
+            ) : null}
+          </div>
+
+          {confirmAction && (
+            <ConfirmDialog
+              title="Clear Messages"
+              description={`This will delete all records up to the latest offset in '${confirmAction.resource.name}'.`}
+              confirmLabel="Clear Messages"
+              requireText={confirmAction.resource.name}
+              onConfirm={handleConfirm}
+              onCancel={() => setConfirmAction(null)}
+            />
+          )}
         </div>
-      </div>
-    );
-  }
+      );
+    }
 
   return (
     <div

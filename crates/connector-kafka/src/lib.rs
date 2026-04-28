@@ -8,7 +8,8 @@ use connector_sdk::{
     FilterCapability, Header, Health, ItemOutcome, ItemResult, Message, MessagePage,
     MessagePosition, MessageRef, NewMessage, NodeRole, OverviewData, OverviewStat, OverviewTable, Page, PageRequest, PublishResult,
     Publisher, Resource, ResourceCreate, ResourceDelete, ResourceDetails, ResourceDiscovery,
-    ResourceId, ResourceKind, ResourcePage, ResourceUpdate, RetryOptions, Secrets, StartPoint,
+    ResourceId, ResourceKind, ResourcePage, ResourcePurge, ResourceUpdate, RetryOptions, Secrets,
+    StartPoint,
     StartPointKind, TailCapability, TailEvent, TailHandle, TailMode, TailOptions, Tailer,
     Topology, TopologyKind, TopologyNode, TopologyProvider, UpdateResource,
 };
@@ -273,7 +274,7 @@ impl Connector for KafkaConnector {
             resource_create: true,
             resource_update: true,
             resource_delete: true,
-            resource_purge: false,
+            resource_purge: true,
             publish: true,
             browse: Some(BrowseCapability {
                 mode: BrowseMode::ReadOnly,
@@ -796,6 +797,9 @@ impl Connector for KafkaConnector {
     fn as_resource_delete(&self) -> Option<&dyn ResourceDelete> {
         Some(self)
     }
+    fn as_resource_purge(&self) -> Option<&dyn ResourcePurge> {
+        Some(self)
+    }
     fn as_publisher(&self) -> Option<&dyn Publisher> {
         Some(self)
     }
@@ -1120,6 +1124,60 @@ impl ResourceDelete for KafkaConnector {
                 ));
             }
         }
+        Ok(())
+    }
+}
+
+#[async_trait]
+impl ResourcePurge for KafkaConnector {
+    async fn purge(&self, id: &ResourceId) -> connector_sdk::Result<()> {
+        let raw = id.as_str().to_string();
+        if is_internal_topic(raw.split(':').next().unwrap_or(&raw)) {
+            return Err(ConnectorError::new(
+                ConnectorErrorKind::InvalidRequest,
+                "Cannot purge internal Kafka topics",
+            ));
+        }
+        let consumer = self.standalone_consumer()?;
+        let tpl = tokio::task::spawn_blocking(move || {
+            let mut tpl = TopicPartitionList::new();
+            if let Some((topic, part_str)) = raw.rsplit_once(':') {
+                let part: i32 = part_str.parse().map_err(|_| {
+                    ConnectorError::new(
+                        ConnectorErrorKind::InvalidRequest,
+                        format!("Invalid partition ID '{part_str}'"),
+                    )
+                })?;
+                let (_, high) = consumer
+                    .fetch_watermarks(topic, part, OP_TIMEOUT)
+                    .map_err(|e| ConnectorError::new(ConnectorErrorKind::Broker, e.to_string()))?;
+                let _ = tpl.add_partition_offset(topic, part, Offset::Offset(high));
+            } else {
+                let meta = consumer
+                    .fetch_metadata(Some(&raw), OP_TIMEOUT)
+                    .map_err(|e| ConnectorError::new(ConnectorErrorKind::Broker, e.to_string()))?;
+                let topic = meta.topics().first().ok_or_else(|| {
+                    ConnectorError::new(ConnectorErrorKind::NotFound, "Topic not found")
+                })?;
+                for p in topic.partitions() {
+                    let (_, high) = consumer
+                        .fetch_watermarks(&raw, p.id(), OP_TIMEOUT)
+                        .unwrap_or((0, 0));
+                    let _ = tpl.add_partition_offset(&raw, p.id(), Offset::Offset(high));
+                }
+            }
+            Ok::<_, ConnectorError>(tpl)
+        })
+        .await
+        .map_err(|e| ConnectorError::new(ConnectorErrorKind::Other, e.to_string()))??;
+
+        if tpl.count() == 0 {
+            return Ok(());
+        }
+        self.admin
+            .delete_records(&tpl, &AdminOptions::new().request_timeout(Some(OP_TIMEOUT)))
+            .await
+            .map_err(|e| ConnectorError::new(ConnectorErrorKind::Broker, e.to_string()))?;
         Ok(())
     }
 }
