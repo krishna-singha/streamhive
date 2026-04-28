@@ -77,7 +77,7 @@ export function ConfigTable({
           borderRadius: 5,
         }}
       >
-        <table style={{ width: "100%", borderCollapse: "collapse", fontSize: 12 }}>
+        <table style={{ width: "100%", borderCollapse: "collapse", fontSize: 12, tableLayout: "fixed" }}>
           <thead>
             <tr
               style={{
@@ -86,10 +86,10 @@ export function ConfigTable({
                 background: "var(--bg-elevated)",
               }}
             >
-              <th style={{ textAlign: "left", padding: "6px 10px" }}>Config Name</th>
-              <th style={{ textAlign: "left", padding: "6px 10px" }}>Value</th>
-              <th style={{ textAlign: "left", padding: "6px 10px" }}>Source</th>
-              <th style={{ textAlign: "right", padding: "6px 10px", width: 140 }}>Action</th>
+              <th style={{ textAlign: "left", padding: "6px 10px", width: "32%" }}>Config Name</th>
+              <th style={{ textAlign: "left", padding: "6px 10px", width: "34%" }}>Value</th>
+              <th style={{ textAlign: "left", padding: "6px 10px", width: "16%" }}>Source</th>
+              <th style={{ textAlign: "right", padding: "6px 10px", width: "18%" }}>Action</th>
             </tr>
           </thead>
           <tbody>
@@ -98,10 +98,10 @@ export function ConfigTable({
               const editable = canEdit && !c.is_read_only && !c.is_sensitive;
               return (
                 <tr key={c.name} style={{ borderBottom: "1px solid var(--border)" }}>
-                  <td className="mono" style={{ padding: "6px 10px" }}>
+                  <td className="mono" style={{ padding: "6px 10px", overflowWrap: "anywhere" }}>
                     {c.name}
                   </td>
-                  <td style={{ padding: "5px 10px" }}>
+                  <td style={{ padding: "5px 10px", overflowWrap: "anywhere" }}>
                     {isEditing ? (
                       <input
                         className="input mono"
