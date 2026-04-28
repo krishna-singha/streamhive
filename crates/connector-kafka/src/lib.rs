@@ -890,10 +890,22 @@ impl ResourceDiscovery for KafkaConnector {
                 .topics()
                 .first()
                 .ok_or_else(|| ConnectorError::new(ConnectorErrorKind::NotFound, "Topic not found"))?;
+            let mut rf = 0usize;
+            let mut urp = 0usize;
+            let mut total_replicas = 0usize;
+            let mut in_sync_replicas = 0usize;
             let children: Vec<Resource> = topic
                 .partitions()
                 .iter()
                 .map(|p| {
+                    let reps = p.replicas().len();
+                    let isr = p.isr().len();
+                    rf = rf.max(reps);
+                    total_replicas += reps;
+                    in_sync_replicas += isr;
+                    if isr < reps {
+                        urp += 1;
+                    }
                     let (low, high) = consumer
                         .fetch_watermarks(&tname_clone, p.id(), OP_TIMEOUT)
                         .unwrap_or((0, 0));
@@ -912,18 +924,32 @@ impl ResourceDiscovery for KafkaConnector {
                     }
                 })
                 .collect();
+            let topic_type = if is_internal_topic(&tname_clone) {
+                "Internal"
+            } else {
+                "External"
+            };
             Ok::<_, ConnectorError>(ResourceDetails {
                 resource: Resource {
                     id: ResourceId::new(&tname_clone),
                     kind: ResourceKind::Topic,
                     name: tname_clone.clone(),
                     parent: None,
-                    metadata: BTreeMap::from([(
-                        "partitions".into(),
-                        serde_json::json!(children.len()),
-                    )]),
+                    metadata: BTreeMap::from([
+                        ("partitions".into(), serde_json::json!(children.len())),
+                        (
+                            "internal".into(),
+                            serde_json::json!(is_internal_topic(&tname_clone)),
+                        ),
+                    ]),
                 },
-                attributes: BTreeMap::new(),
+                attributes: BTreeMap::from([
+                    ("replication_factor".into(), serde_json::json!(rf)),
+                    ("urp".into(), serde_json::json!(urp)),
+                    ("in_sync_replicas".into(), serde_json::json!(in_sync_replicas)),
+                    ("total_replicas".into(), serde_json::json!(total_replicas)),
+                    ("type".into(), serde_json::json!(topic_type)),
+                ]),
                 children,
                 configs: vec![],
             })

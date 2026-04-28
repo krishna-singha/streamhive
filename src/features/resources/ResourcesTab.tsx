@@ -180,30 +180,96 @@ export function ResourcesTab({ session }: { session: ConnectedSessionInfo }) {
             <div className="empty-state">Loading resource details...</div>
           ) : details ? (
             <>
-              {details.children.length > 0 && (
-                <div
-                  style={{
-                    display: "grid",
-                    gridTemplateColumns: "repeat(auto-fill, minmax(170px, 1fr))",
-                    gap: 10,
-                  }}
-                >
-                  <div className="card" style={{ padding: "10px 12px" }}>
-                    <div style={{ fontSize: 11, color: "var(--text-muted)" }}>Partitions</div>
-                    <div className="mono" style={{ fontSize: 17, fontWeight: 600 }}>
-                      {details.children.length}
-                    </div>
+              {(() => {
+                const cfgVal = (name: string) =>
+                  details.configs?.find((c) => c.name === name)?.value ?? null;
+                const cleanupPolicy = cfgVal("cleanup.policy");
+                const segmentBytes = cfgVal("segment.bytes");
+                const retentionMs = cfgVal("retention.ms");
+                const rf = details.attributes?.replication_factor;
+                const urp = details.attributes?.urp;
+                const isr = details.attributes?.in_sync_replicas;
+                const totalRep = details.attributes?.total_replicas;
+                const topicType = details.attributes?.type;
+
+                const statCards: { label: string; value: string; color?: string }[] = [];
+                if (details.children.length > 0) {
+                  statCards.push({ label: "Partitions", value: String(details.children.length) });
+                }
+                if (rf != null) {
+                  statCards.push({ label: "Replication Factor", value: String(rf) });
+                }
+                if (urp != null) {
+                  statCards.push({
+                    label: "URP",
+                    value: String(urp),
+                    color: Number(urp) === 0 ? "#86efac" : "#fcd34d",
+                  });
+                }
+                if (isr != null && totalRep != null) {
+                  statCards.push({
+                    label: "In Sync Replicas",
+                    value: `${isr} of ${totalRep}`,
+                    color: Number(isr) === Number(totalRep) ? "#86efac" : "#fcd34d",
+                  });
+                }
+                if (topicType != null) {
+                  statCards.push({
+                    label: "Type",
+                    value: String(topicType),
+                    color: "#93c5fd",
+                  });
+                }
+                if (details.children.length > 0) {
+                  statCards.push({ label: "Offset Range Total", value: String(totalApproxMsgs) });
+                }
+                if (cleanupPolicy) {
+                  statCards.push({ label: "Clean Up Policy", value: cleanupPolicy });
+                }
+                if (retentionMs) {
+                  const ms = Number(retentionMs);
+                  const fmt =
+                    !Number.isNaN(ms) && ms > 0
+                      ? ms >= 86400000
+                        ? `${(ms / 86400000).toFixed(1)}d`
+                        : `${Math.round(ms / 60000)}m`
+                      : retentionMs;
+                  statCards.push({ label: "Retention", value: fmt });
+                }
+                if (segmentBytes) {
+                  const b = Number(segmentBytes);
+                  const fmt =
+                    !Number.isNaN(b) && b >= 1024 * 1024
+                      ? `${(b / (1024 * 1024)).toFixed(0)} MiB`
+                      : segmentBytes;
+                  statCards.push({ label: "Segment Size", value: fmt });
+                }
+
+                if (statCards.length === 0) return null;
+                return (
+                  <div
+                    style={{
+                      display: "grid",
+                      gridTemplateColumns: "repeat(auto-fill, minmax(165px, 1fr))",
+                      gap: 10,
+                    }}
+                  >
+                    {statCards.map((sc) => (
+                      <div key={sc.label} className="card" style={{ padding: "10px 12px" }}>
+                        <div style={{ fontSize: 11, color: "var(--text-muted)", marginBottom: 4 }}>
+                          {sc.label}
+                        </div>
+                        <div
+                          className="mono"
+                          style={{ fontSize: 16, fontWeight: 600, color: sc.color ?? "var(--text)" }}
+                        >
+                          {sc.value}
+                        </div>
+                      </div>
+                    ))}
                   </div>
-                  <div className="card" style={{ padding: "10px 12px" }}>
-                    <div style={{ fontSize: 11, color: "var(--text-muted)" }}>
-                      Offset Range Total
-                    </div>
-                    <div className="mono" style={{ fontSize: 17, fontWeight: 600 }}>
-                      {totalApproxMsgs}
-                    </div>
-                  </div>
-                </div>
-              )}
+                );
+              })()}
 
               {Object.keys(details.attributes).length > 0 && (
                 <div className="card">
