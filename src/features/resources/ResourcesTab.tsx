@@ -1,5 +1,6 @@
 import { useMemo, useState } from "react";
 import {
+  ArrowLeft,
   Database,
   MoreVertical,
   Radio,
@@ -99,6 +100,188 @@ export function ResourcesTab({ session }: { session: ConnectedSessionInfo }) {
     }
   };
 
+  // Dedicated full-screen Details view when a topic/resource is clicked
+  if (loadingDetails || details) {
+    const totalApproxMsgs = (details?.children ?? []).reduce((acc, ch) => {
+      const low = Number(ch.metadata?.earliest_offset ?? 0);
+      const high = Number(ch.metadata?.latest_offset ?? 0);
+      return acc + Math.max(0, high - low);
+    }, 0);
+
+    return (
+      <div style={{ display: "flex", flexDirection: "column", flex: 1, minHeight: 0 }}>
+        <div className="toolbar">
+          <button
+            className="btn"
+            onClick={() => setDetails(null)}
+          >
+            <ArrowLeft size={13} /> Back
+          </button>
+          <span className="mono" style={{ fontWeight: 600, fontSize: 14 }}>
+            {loadingDetails ? "Loading..." : details?.resource.name}
+          </span>
+          {details && (
+            <span className="badge">{details.resource.kind}</span>
+          )}
+          {details && isInternal(details.resource) && (
+            <span className="badge badge-amber">internal</span>
+          )}
+          {details && (
+            <div style={{ marginLeft: "auto", display: "flex", gap: 6 }}>
+              <button className="btn" onClick={() => handleDescribe(details.resource.id)}>
+                <RefreshCw size={12} /> Refresh
+              </button>
+              {session.capabilities.browse && (
+                <button
+                  className="btn btn-primary"
+                  onClick={() => {
+                    selectResource(details.resource.id);
+                    setActiveTab("messages");
+                  }}
+                >
+                  <Database size={12} /> Browse Messages
+                </button>
+              )}
+              {session.capabilities.publish && !session.read_only && !isInternal(details.resource) && (
+                <button
+                  className="btn"
+                  onClick={() => {
+                    selectResource(details.resource.id);
+                    setActiveTab("publish");
+                  }}
+                >
+                  <Send size={12} /> Publish
+                </button>
+              )}
+              {session.capabilities.tail && (
+                <button
+                  className="btn"
+                  onClick={() => {
+                    selectResource(details.resource.id);
+                    setActiveTab("tail");
+                  }}
+                >
+                  <Radio size={12} /> Live Tail
+                </button>
+              )}
+            </div>
+          )}
+        </div>
+
+        <div className="tab-scroll">
+          {loadingDetails && !details ? (
+            <div className="empty-state">Loading resource details...</div>
+          ) : details ? (
+            <>
+              {details.children.length > 0 && (
+                <div
+                  style={{
+                    display: "grid",
+                    gridTemplateColumns: "repeat(auto-fill, minmax(170px, 1fr))",
+                    gap: 10,
+                  }}
+                >
+                  <div className="card" style={{ padding: "10px 12px" }}>
+                    <div style={{ fontSize: 11, color: "var(--text-muted)" }}>Partitions</div>
+                    <div className="mono" style={{ fontSize: 17, fontWeight: 600 }}>
+                      {details.children.length}
+                    </div>
+                  </div>
+                  <div className="card" style={{ padding: "10px 12px" }}>
+                    <div style={{ fontSize: 11, color: "var(--text-muted)" }}>
+                      Offset Range Total
+                    </div>
+                    <div className="mono" style={{ fontSize: 17, fontWeight: 600 }}>
+                      {totalApproxMsgs}
+                    </div>
+                  </div>
+                </div>
+              )}
+
+              {Object.keys(details.attributes).length > 0 && (
+                <div className="card">
+                  <div style={{ fontWeight: 600, fontSize: 12, marginBottom: 6 }}>Attributes</div>
+                  <pre className="mono" style={{ margin: 0, fontSize: 12, color: "var(--text-muted)" }}>
+                    {JSON.stringify(details.attributes, null, 2)}
+                  </pre>
+                </div>
+              )}
+
+              {details.children.length > 0 && (
+                <div className="card" style={{ padding: 0, overflow: "hidden" }}>
+                  <div
+                    style={{
+                      padding: "8px 12px",
+                      fontWeight: 600,
+                      borderBottom: "1px solid var(--border)",
+                      background: "var(--bg-elevated)",
+                    }}
+                  >
+                    Partitions ({details.children.length})
+                  </div>
+                  <div style={{ overflowX: "auto" }}>
+                    <table style={{ width: "100%", borderCollapse: "collapse", fontSize: 12 }}>
+                      <thead>
+                        <tr style={{ borderBottom: "1px solid var(--border)", color: "var(--text-muted)" }}>
+                          <th style={{ textAlign: "left", padding: "6px 12px" }}>Partition</th>
+                          <th style={{ textAlign: "left", padding: "6px 12px" }}>Leader</th>
+                          <th style={{ textAlign: "left", padding: "6px 12px" }}>Replicas</th>
+                          <th style={{ textAlign: "left", padding: "6px 12px" }}>ISR</th>
+                          <th style={{ textAlign: "left", padding: "6px 12px" }}>Earliest Offset</th>
+                          <th style={{ textAlign: "left", padding: "6px 12px" }}>Latest Offset</th>
+                        </tr>
+                      </thead>
+                      <tbody>
+                        {details.children.map((ch) => (
+                          <tr key={ch.id} style={{ borderBottom: "1px solid var(--border)" }}>
+                            <td className="mono" style={{ padding: "6px 12px" }}>{ch.name}</td>
+                            <td className="mono" style={{ padding: "6px 12px" }}>
+                              {ch.metadata?.leader != null ? String(ch.metadata.leader) : "—"}
+                            </td>
+                            <td className="mono" style={{ padding: "6px 12px" }}>
+                              {ch.metadata?.replicas ? JSON.stringify(ch.metadata.replicas) : "—"}
+                            </td>
+                            <td className="mono" style={{ padding: "6px 12px" }}>
+                              {ch.metadata?.isr ? JSON.stringify(ch.metadata.isr) : "—"}
+                            </td>
+                            <td className="mono" style={{ padding: "6px 12px" }}>
+                              {ch.metadata?.earliest_offset != null ? String(ch.metadata.earliest_offset) : "—"}
+                            </td>
+                            <td className="mono" style={{ padding: "6px 12px" }}>
+                              {ch.metadata?.latest_offset != null ? String(ch.metadata.latest_offset) : "—"}
+                            </td>
+                          </tr>
+                        ))}
+                      </tbody>
+                    </table>
+                  </div>
+                </div>
+              )}
+
+              {details.configs && details.configs.length > 0 && (
+                <div className="card">
+                  <div style={{ fontWeight: 600, fontSize: 13, marginBottom: 8 }}>
+                    Topic Configs
+                  </div>
+                  <ConfigTable
+                    configs={details.configs}
+                    canEdit={
+                      !isInternal(details.resource) &&
+                      !session.read_only &&
+                      session.capabilities.resource_update
+                    }
+                    placeholder="Filter topic configs..."
+                    onSaveEntry={handleSaveTopicConfig}
+                  />
+                </div>
+              )}
+            </>
+          ) : null}
+        </div>
+      </div>
+    );
+  }
+
   return (
     <div
       style={{ display: "flex", flexDirection: "column", flex: 1, minHeight: 0 }}
@@ -142,7 +325,6 @@ export function ResourcesTab({ session }: { session: ConnectedSessionInfo }) {
             <tbody>
               {filtered.map((r) => {
                 const internal = isInternal(r);
-                const isSelected = details?.resource.id === r.id;
                 return (
                   <tr
                     key={r.id}
@@ -150,7 +332,6 @@ export function ResourcesTab({ session }: { session: ConnectedSessionInfo }) {
                     style={{
                       borderBottom: "1px solid var(--border)",
                       cursor: "pointer",
-                      background: isSelected ? "var(--bg-active)" : undefined,
                     }}
                   >
                     <td className="mono" style={{ padding: "7px 12px", fontWeight: 500 }}>
@@ -307,115 +488,6 @@ export function ResourcesTab({ session }: { session: ConnectedSessionInfo }) {
             </tbody>
           </table>
         </div>
-
-        {(loadingDetails || details) && (
-          <div className="card" style={{ borderColor: "var(--accent)" }}>
-            <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: 10 }}>
-              <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
-                <span style={{ fontWeight: 600, fontSize: 14 }}>
-                  {loadingDetails ? "Loading details..." : `${details?.resource.name} (${details?.resource.kind})`}
-                </span>
-                {details && isInternal(details.resource) && (
-                  <span className="badge badge-amber">internal</span>
-                )}
-              </div>
-              <div style={{ display: "flex", gap: 6 }}>
-                {details && session.capabilities.browse && (
-                  <button
-                    className="btn"
-                    onClick={() => {
-                      selectResource(details.resource.id);
-                      setActiveTab("messages");
-                    }}
-                  >
-                    <Database size={12} /> Browse
-                  </button>
-                )}
-                {details && session.capabilities.tail && (
-                  <button
-                    className="btn"
-                    onClick={() => {
-                      selectResource(details.resource.id);
-                      setActiveTab("tail");
-                    }}
-                  >
-                    <Radio size={12} /> Live Tail
-                  </button>
-                )}
-                <button className="btn" onClick={() => setDetails(null)}>
-                  Close
-                </button>
-              </div>
-            </div>
-
-            {details && (
-              <>
-                {Object.keys(details.attributes).length > 0 && (
-                  <pre className="mono" style={{ margin: "0 0 10px", fontSize: 12, color: "var(--text-muted)" }}>
-                    {JSON.stringify(details.attributes, null, 2)}
-                  </pre>
-                )}
-
-                {details.children.length > 0 && (
-                  <div style={{ marginBottom: 12 }}>
-                    <div style={{ fontWeight: 600, fontSize: 12, marginBottom: 6 }}>
-                      Partitions / Children ({details.children.length})
-                    </div>
-                    <div style={{ maxHeight: 240, overflow: "auto", border: "1px solid var(--border)", borderRadius: 5 }}>
-                      <table style={{ width: "100%", borderCollapse: "collapse", fontSize: 12 }}>
-                        <thead>
-                          <tr style={{ borderBottom: "1px solid var(--border)", color: "var(--text-muted)", background: "var(--bg-elevated)" }}>
-                            <th style={{ textAlign: "left", padding: "6px 10px" }}>Partition</th>
-                            <th style={{ textAlign: "left", padding: "6px 10px" }}>Leader</th>
-                            <th style={{ textAlign: "left", padding: "6px 10px" }}>Replicas</th>
-                            <th style={{ textAlign: "left", padding: "6px 10px" }}>ISR</th>
-                            <th style={{ textAlign: "left", padding: "6px 10px" }}>Earliest Offset</th>
-                            <th style={{ textAlign: "left", padding: "6px 10px" }}>Latest Offset</th>
-                          </tr>
-                        </thead>
-                        <tbody>
-                          {details.children.map((ch) => (
-                            <tr key={ch.id} style={{ borderBottom: "1px solid var(--border)" }}>
-                              <td className="mono" style={{ padding: "5px 10px" }}>{ch.name}</td>
-                              <td className="mono" style={{ padding: "5px 10px" }}>
-                                {ch.metadata?.leader != null ? String(ch.metadata.leader) : "—"}
-                              </td>
-                              <td className="mono" style={{ padding: "5px 10px" }}>
-                                {ch.metadata?.replicas ? JSON.stringify(ch.metadata.replicas) : "—"}
-                              </td>
-                              <td className="mono" style={{ padding: "5px 10px" }}>
-                                {ch.metadata?.isr ? JSON.stringify(ch.metadata.isr) : "—"}
-                              </td>
-                              <td className="mono" style={{ padding: "5px 10px" }}>
-                                {ch.metadata?.earliest_offset != null ? String(ch.metadata.earliest_offset) : "—"}
-                              </td>
-                              <td className="mono" style={{ padding: "5px 10px" }}>
-                                {ch.metadata?.latest_offset != null ? String(ch.metadata.latest_offset) : "—"}
-                              </td>
-                            </tr>
-                          ))}
-                        </tbody>
-                      </table>
-                    </div>
-                  </div>
-                )}
-
-                {details.configs && details.configs.length > 0 && (
-                  <ConfigTable
-                    configs={details.configs}
-                    canEdit={
-                      !isInternal(details.resource) &&
-                      !session.read_only &&
-                      session.capabilities.resource_update
-                    }
-                    placeholder="Filter topic configs..."
-                    onSaveEntry={handleSaveTopicConfig}
-                  />
-                )}
-              </>
-            )}
-          </div>
-        )}
       </div>
 
       {confirmAction && (
