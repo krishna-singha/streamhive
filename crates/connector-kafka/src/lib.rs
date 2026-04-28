@@ -779,6 +779,8 @@ impl Connector for KafkaConnector {
                 ));
             }
         }
+        self.wait_for_configs(&ResourceSpecifier::Broker(bid), &merged)
+            .await;
         Ok(())
     }
 
@@ -1011,7 +1013,45 @@ impl ResourceUpdate for KafkaConnector {
                 ));
             }
         }
+        self.wait_for_configs(&ResourceSpecifier::Topic(id.as_str()), &merged)
+            .await;
         self.describe(id).await
+    }
+}
+
+impl KafkaConnector {
+    async fn wait_for_configs(
+        &self,
+        spec: &ResourceSpecifier<'_>,
+        expected: &BTreeMap<String, String>,
+    ) {
+        if expected.is_empty() {
+            return;
+        }
+        for _ in 0..8 {
+            if let Ok(cfgs) = self
+                .admin
+                .describe_configs(
+                    &[*spec],
+                    &AdminOptions::new().request_timeout(Some(OP_TIMEOUT)),
+                )
+                .await
+            {
+                if let Some(Ok(cfg_res)) = cfgs.into_iter().next() {
+                    let all_match = expected.iter().all(|(k, v)| {
+                        cfg_res
+                            .get(k)
+                            .and_then(|e| e.value.as_ref())
+                            .map(|actual| actual == v)
+                            .unwrap_or(false)
+                    });
+                    if all_match {
+                        return;
+                    }
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(150)).await;
+        }
     }
 }
 
