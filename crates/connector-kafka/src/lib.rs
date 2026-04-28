@@ -361,7 +361,7 @@ impl Connector for KafkaConnector {
             }
 
             for t in meta.topics() {
-                let is_internal = t.name().starts_with("__");
+                let is_internal = is_internal_topic(t.name());
                 if !is_internal {
                     user_topics += 1;
                 }
@@ -851,7 +851,7 @@ impl ResourceDiscovery for KafkaConnector {
                         ),
                         (
                             "internal".into(),
-                            serde_json::json!(t.name().starts_with("__")),
+                            serde_json::json!(is_internal_topic(t.name())),
                         ),
                     ]),
                 })
@@ -1573,6 +1573,10 @@ impl TopologyProvider for KafkaConnector {
         .await
         .map_err(|e| ConnectorError::new(ConnectorErrorKind::Other, e.to_string()))?
     }
+}
+
+fn is_internal_topic(name: &str) -> bool {
+    name.starts_with("__") || name == "_schemas" || name.starts_with("_confluent")
 }
 
 fn borrowed_to_message<M: KafkaMessage>(m: &M) -> Message {

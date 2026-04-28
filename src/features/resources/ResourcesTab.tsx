@@ -29,7 +29,10 @@ export function ResourcesTab({ session }: { session: ConnectedSessionInfo }) {
 
   const resources = resourcesByConn[session.connection_id] ?? [];
   const isInternal = (r: Resource) =>
-    Boolean(r.metadata?.internal) || r.name.startsWith("__");
+    Boolean(r.metadata?.internal) ||
+    r.name.startsWith("__") ||
+    r.name === "_schemas" ||
+    r.name.startsWith("_confluent");
 
   const filtered = useMemo(() => {
     const q = filter.trim().toLowerCase();
