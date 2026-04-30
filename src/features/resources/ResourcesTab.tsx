@@ -10,7 +10,6 @@ import {
   Trash2,
 } from "lucide-react";
 import { api } from "../../api/client";
-import { ConfigTable } from "../../components/ConfigTable";
 import { ConfirmDialog } from "../../components/ConfirmDialog";
 import { extractErrorMessage, useAppStore } from "../../stores/useAppStore";
 import type { ConnectedSessionInfo, Resource, ResourceDetails } from "../../types/streamhive";
@@ -54,21 +53,6 @@ export function ResourcesTab({ session }: { session: ConnectedSessionInfo }) {
       setError(extractErrorMessage(e));
     } finally {
       setLoadingDetails(false);
-    }
-  };
-
-  const handleSaveTopicConfig = async (name: string, newValue: string) => {
-    if (!details) return;
-    try {
-      const updated = await api.updateResource(
-        session.connection_id,
-        details.resource.id,
-        { configs: { [name]: newValue } }
-      );
-      setDetails(updated);
-      setStatus(`Updated '${name}' on ${details.resource.name}`);
-    } catch (e) {
-      setError(extractErrorMessage(e));
     }
   };
 
@@ -398,24 +382,6 @@ export function ResourcesTab({ session }: { session: ConnectedSessionInfo }) {
                   </div>
                 </div>
               )}
-
-                {details.configs && details.configs.length > 0 && (
-                  <div className="card">
-                    <div style={{ fontWeight: 600, fontSize: 13, marginBottom: 8 }}>
-                      Topic Configs
-                    </div>
-                    <ConfigTable
-                      configs={details.configs}
-                      canEdit={
-                        !isInternal(details.resource) &&
-                        !session.read_only &&
-                        session.capabilities.resource_update
-                      }
-                      placeholder="Filter topic configs..."
-                      onSaveEntry={handleSaveTopicConfig}
-                    />
-                  </div>
-                )}
               </>
             ) : null}
           </div>
