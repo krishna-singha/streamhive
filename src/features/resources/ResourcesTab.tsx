@@ -271,14 +271,27 @@ export function ResourcesTab({ session }: { session: ConnectedSessionInfo }) {
                 );
               })()}
 
-              {Object.keys(details.attributes).length > 0 && (
-                <div className="card">
-                  <div style={{ fontWeight: 600, fontSize: 12, marginBottom: 6 }}>Attributes</div>
-                  <pre className="mono" style={{ margin: 0, fontSize: 12, color: "var(--text-muted)" }}>
-                    {JSON.stringify(details.attributes, null, 2)}
-                  </pre>
-                </div>
-              )}
+              {(() => {
+                const cardKeys = new Set([
+                  "replication_factor",
+                  "urp",
+                  "in_sync_replicas",
+                  "total_replicas",
+                  "type",
+                ]);
+                const extraAttrs = Object.fromEntries(
+                  Object.entries(details.attributes).filter(([k]) => !cardKeys.has(k))
+                );
+                if (Object.keys(extraAttrs).length === 0) return null;
+                return (
+                  <div className="card">
+                    <div style={{ fontWeight: 600, fontSize: 12, marginBottom: 6 }}>Attributes</div>
+                    <pre className="mono" style={{ margin: 0, fontSize: 12, color: "var(--text-muted)" }}>
+                      {JSON.stringify(extraAttrs, null, 2)}
+                    </pre>
+                  </div>
+                );
+              })()}
 
               {details.children.length > 0 && (
                 <div className="card" style={{ padding: 0, overflow: "visible" }}>
