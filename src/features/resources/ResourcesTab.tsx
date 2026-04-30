@@ -382,6 +382,7 @@ export function ResourcesTab({ session }: { session: ConnectedSessionInfo }) {
                   </div>
                 </div>
               )}
+
               </>
             ) : null}
           </div>
