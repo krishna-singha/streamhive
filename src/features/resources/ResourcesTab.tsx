@@ -382,24 +382,23 @@ export function ResourcesTab({ session }: { session: ConnectedSessionInfo }) {
                   </div>
                 </div>
               )}
-
-              </>
-            ) : null}
-          </div>
-
-          {confirmAction && (
-            <ConfirmDialog
-              title="Clear Messages"
-              description={`This will delete all records up to the latest offset in '${confirmAction.resource.name}'.`}
-              confirmLabel="Clear Messages"
-              requireText={confirmAction.resource.name}
-              onConfirm={handleConfirm}
-              onCancel={() => setConfirmAction(null)}
-            />
-          )}
+            </>
+          ) : null}
         </div>
-      );
-    }
+
+        {confirmAction && (
+          <ConfirmDialog
+            title="Clear Messages"
+            description={`This will delete all records up to the latest offset in '${confirmAction.resource.name}'.`}
+            confirmLabel="Clear Messages"
+            requireText={confirmAction.resource.name}
+            onConfirm={handleConfirm}
+            onCancel={() => setConfirmAction(null)}
+          />
+        )}
+      </div>
+    );
+  }
 
   return (
     <div
@@ -470,8 +469,8 @@ export function ResourcesTab({ session }: { session: ConnectedSessionInfo }) {
                       {r.metadata?.partitions != null
                         ? `partitions: ${r.metadata.partitions}`
                         : Object.keys(r.metadata).length > 0
-                        ? JSON.stringify(r.metadata)
-                        : "—"}
+                          ? JSON.stringify(r.metadata)
+                          : "—"}
                     </td>
                     <td
                       style={{ padding: "4px 10px", textAlign: "right", position: "relative" }}
@@ -615,8 +614,8 @@ export function ResourcesTab({ session }: { session: ConnectedSessionInfo }) {
             confirmAction.type === "delete"
               ? "Delete Resource"
               : confirmAction.type === "purge"
-              ? "Clear Messages"
-              : "Recreate Resource"
+                ? "Clear Messages"
+                : "Recreate Resource"
           }
           description={`This will ${confirmAction.type} '${confirmAction.resource.name}'.`}
           confirmLabel="Confirm"
