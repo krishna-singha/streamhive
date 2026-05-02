@@ -604,21 +604,32 @@ pub async fn capture_fixture(
         .as_browser()
         .ok_or_else(|| ConnectorError::unsupported("browse"))?;
     let limit = max_messages.unwrap_or(500).min(10_000);
-    let page = with_timeout(
-        REQUEST_TIMEOUT,
-        browser.browse(
-            &source,
-            BrowseQuery {
-                page: PageRequest {
-                    limit,
-                    cursor: None,
+    let mut collected = Vec::new();
+    let mut cursor: Option<String> = None;
+    while collected.len() < limit {
+        let remaining = limit - collected.len();
+        let page = with_timeout(
+            REQUEST_TIMEOUT,
+            browser.browse(
+                &source,
+                BrowseQuery {
+                    page: PageRequest {
+                        limit: remaining.min(200),
+                        cursor: cursor.clone(),
+                    },
+                    start: Some(connector_sdk::BrowseStart::Earliest),
+                    partition: None,
                 },
-                start: None,
-                partition: None,
-            },
-        ),
-    )
-    .await?;
+            ),
+        )
+        .await?;
+        let got = page.items.len();
+        collected.extend(page.items);
+        match page.next_cursor {
+            Some(next) if got > 0 => cursor = Some(next),
+            _ => break,
+        }
+    }
     let dir = state.workspace.read().unwrap().fixtures_dir();
     let limits = fixtures::CaptureLimits {
         max_messages: limit,
@@ -629,7 +640,7 @@ pub async fn capture_fixture(
         &name,
         &session.metadata_kind(),
         source.as_str(),
-        &page.items,
+        &collected,
         &limits,
     )
     .map_err(|e| ConnectorError::new(ConnectorErrorKind::Other, e.to_string()))

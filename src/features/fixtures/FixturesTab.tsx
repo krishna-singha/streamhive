@@ -10,7 +10,20 @@ import type {
 import { formatBytes } from "../../utils/payload";
 
 export function FixturesTab({ session }: { session: ConnectedSessionInfo }) {
-  const { selectedResourceId, setError, setStatus } = useAppStore();
+  const { resourcesByConn, selectedResourceId, selectResource, setError, setStatus } =
+    useAppStore();
+  const resources = (resourcesByConn[session.connection_id] ?? []).filter(
+    (r) =>
+      !r.metadata?.internal &&
+      !r.name.startsWith("__") &&
+      r.name !== "_schemas" &&
+      !r.name.startsWith("_confluent")
+  );
+  const effectiveResourceId =
+    (selectedResourceId && resources.some((r) => r.id === selectedResourceId)
+      ? selectedResourceId
+      : resources[0]?.id) ?? null;
+
   const [fixtures, setFixtures] = useState<FixtureSummary[]>([]);
   const [captureName, setCaptureName] = useState("capture-sample");
   const [maxMsgs, setMaxMsgs] = useState(200);
@@ -32,15 +45,25 @@ export function FixturesTab({ session }: { session: ConnectedSessionInfo }) {
   }, []);
 
   const handleCapture = async () => {
-    if (!selectedResourceId || !captureName.trim()) return;
+    if (!effectiveResourceId || !captureName.trim()) return;
     try {
       const m = await api.captureFixture(
         session.connection_id,
-        selectedResourceId,
+        effectiveResourceId,
         captureName.trim(),
         maxMsgs
       );
-      setStatus(`Captured ${m.message_count} messages (${formatBytes(m.byte_size)})`);
+      if (m.message_count === 0) {
+        setStatus(
+          `Captured 0 messages from '${effectiveResourceId}' (resource is empty)`
+        );
+      } else {
+        setStatus(
+          `Captured ${m.message_count} messages from '${effectiveResourceId}' (${formatBytes(
+            m.byte_size
+          )})`
+        );
+      }
       await refresh();
     } catch (e) {
       setError(extractErrorMessage(e));
@@ -57,14 +80,14 @@ export function FixturesTab({ session }: { session: ConnectedSessionInfo }) {
   };
 
   const handleReplay = async (name: string, dryRun: boolean) => {
-    if (!selectedResourceId) {
-      setError("Select a target resource in the sidebar to replay into");
+    if (!effectiveResourceId) {
+      setError("Select a target resource to replay into");
       return;
     }
     try {
       const rep = await api.replayFixture(
         session.connection_id,
-        selectedResourceId,
+        effectiveResourceId,
         name,
         {
           messages_per_sec: ratePerSec,
@@ -80,7 +103,7 @@ export function FixturesTab({ session }: { session: ConnectedSessionInfo }) {
       setStatus(
         dryRun
           ? `Dry-run: ${rep.total_records} records ready`
-          : `Replayed ${rep.sent}/${rep.total_records} records`
+          : `Replayed ${rep.sent}/${rep.total_records} records to '${effectiveResourceId}'`
       );
     } catch (e) {
       setError(extractErrorMessage(e));
@@ -90,9 +113,25 @@ export function FixturesTab({ session }: { session: ConnectedSessionInfo }) {
   return (
     <div style={{ display: "flex", flexDirection: "column", flex: 1, minHeight: 0 }}>
       <div className="toolbar">
+        <select
+          className="select mono"
+          style={{ maxWidth: 220 }}
+          value={effectiveResourceId ?? ""}
+          onChange={(e) => selectResource(e.target.value)}
+        >
+          {resources.length === 0 ? (
+            <option value="">No resources</option>
+          ) : (
+            resources.map((r) => (
+              <option key={r.id} value={r.id}>
+                {r.name}
+              </option>
+            ))
+          )}
+        </select>
         <input
           className="input mono"
-          style={{ width: 170 }}
+          style={{ width: 160 }}
           value={captureName}
           onChange={(e) => setCaptureName(e.target.value)}
           placeholder="fixture-name"
@@ -100,7 +139,7 @@ export function FixturesTab({ session }: { session: ConnectedSessionInfo }) {
         <input
           type="number"
           className="input mono"
-          style={{ width: 80 }}
+          style={{ width: 75 }}
           value={maxMsgs}
           min={1}
           max={10000}
@@ -108,10 +147,10 @@ export function FixturesTab({ session }: { session: ConnectedSessionInfo }) {
         />
         <button
           className="btn btn-primary"
-          disabled={!selectedResourceId || !session.capabilities.browse}
+          disabled={!effectiveResourceId || !session.capabilities.browse}
           onClick={handleCapture}
         >
-          <Save size={13} /> Capture from {selectedResourceId ?? "resource"}
+          <Save size={13} /> Capture
         </button>
 
         <label style={{ display: "flex", alignItems: "center", gap: 4, fontSize: 12 }}>
@@ -119,7 +158,7 @@ export function FixturesTab({ session }: { session: ConnectedSessionInfo }) {
           <input
             type="number"
             className="input mono"
-            style={{ width: 65 }}
+            style={{ width: 62 }}
             value={ratePerSec}
             min={1}
             onChange={(e) => setRatePerSec(Number(e.target.value) || 50)}
@@ -150,7 +189,7 @@ export function FixturesTab({ session }: { session: ConnectedSessionInfo }) {
         </div>
       )}
 
-      <div style={{ padding: 14, overflowY: "auto", display: "flex", flexDirection: "column", gap: 8 }}>
+      <div className="tab-scroll">
         {fixtures.length === 0 ? (
           <div className="empty-state">
             No NDJSON fixtures captured yet. Select a resource and click Capture.
@@ -183,7 +222,7 @@ export function FixturesTab({ session }: { session: ConnectedSessionInfo }) {
                 </button>
                 <button
                   className="btn btn-primary"
-                  disabled={session.read_only || !session.capabilities.publish}
+                  disabled={!effectiveResourceId || session.read_only || !session.capabilities.publish}
                   onClick={() => handleReplay(f.name, false)}
                 >
                   <Play size={13} /> Replay
