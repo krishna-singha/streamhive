@@ -12,7 +12,6 @@ import {
   Play,
   Plus,
   Radio,
-  Send,
   ShieldAlert,
   Square,
   Trash2,
@@ -26,7 +25,6 @@ import { FailuresTab } from "./features/failures/FailuresTab";
 import { FixturesTab } from "./features/fixtures/FixturesTab";
 import { MessagesTab } from "./features/messages/MessagesTab";
 import { OverviewTab } from "./features/overview/OverviewTab";
-import { PublishTab } from "./features/publishing/PublishTab";
 import { ResourcesTab } from "./features/resources/ResourcesTab";
 import { TailTab } from "./features/tail/TailTab";
 import { TopologyTab } from "./features/topology/TopologyTab";
@@ -92,9 +90,6 @@ export function App() {
     }
     if (caps.browse) {
       tabs.push({ id: "messages", label: "Messages", icon: <Database size={13} /> });
-    }
-    if (caps.publish) {
-      tabs.push({ id: "publish", label: "Publish", icon: <Send size={13} /> });
     }
     if (caps.tail) {
       tabs.push({ id: "tail", label: "Live Tail", icon: <Radio size={13} /> });
@@ -300,7 +295,6 @@ export function App() {
             {activeTab === "resources" && <ResourcesTab session={activeSession} />}
             {activeTab === "consumers" && <ConsumersTab session={activeSession} />}
             {activeTab === "messages" && <MessagesTab session={activeSession} />}
-            {activeTab === "publish" && <PublishTab session={activeSession} />}
             {activeTab === "tail" && <TailTab session={activeSession} />}
             {activeTab === "failures" && <FailuresTab session={activeSession} />}
             {activeTab === "fixtures" && <FixturesTab session={activeSession} />}

@@ -6,7 +6,6 @@ import {
   Radio,
   RefreshCw,
   RotateCcw,
-  Send,
   Trash2,
 } from "lucide-react";
 import { api } from "../../api/client";
@@ -131,17 +130,6 @@ export function ResourcesTab({ session }: { session: ConnectedSessionInfo }) {
                   }}
                 >
                   <Database size={12} /> Browse Messages
-                </button>
-              )}
-              {session.capabilities.publish && !session.read_only && !isInternal(details.resource) && (
-                <button
-                  className="btn"
-                  onClick={() => {
-                    selectResource(details.resource.id);
-                    setActiveTab("publish");
-                  }}
-                >
-                  <Send size={12} /> Publish
                 </button>
               )}
               {session.capabilities.tail && (
@@ -518,21 +506,6 @@ export function ResourcesTab({ session }: { session: ConnectedSessionInfo }) {
                                 >
                                   <span className="tree-row-left">
                                     <Database size={12} /> Browse Messages
-                                  </span>
-                                </button>
-                              )}
-                              {session.capabilities.publish && !session.read_only && (
-                                <button
-                                  className="tree-row"
-                                  style={{ border: "none", background: "transparent", width: "100%" }}
-                                  onClick={() => {
-                                    setOpenMenuId(null);
-                                    selectResource(r.id);
-                                    setActiveTab("publish");
-                                  }}
-                                >
-                                  <span className="tree-row-left">
-                                    <Send size={12} /> Publish Message
                                   </span>
                                 </button>
                               )}

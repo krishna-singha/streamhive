@@ -12,7 +12,6 @@ export type MainTabId =
   | "resources"
   | "consumers"
   | "messages"
-  | "publish"
   | "tail"
   | "failures"
   | "fixtures"
