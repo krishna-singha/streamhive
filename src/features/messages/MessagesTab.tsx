@@ -10,6 +10,11 @@ import { bytesToUtf8, formatTimestamp } from "../../utils/payload";
 export function MessagesTab({ session }: { session: ConnectedSessionInfo }) {
   const { resourcesByConn, selectedResourceId, selectResource, setError } = useAppStore();
   const resources = resourcesByConn[session.connection_id] ?? [];
+  const effectiveResourceId =
+    (selectedResourceId && resources.some((r) => r.id === selectedResourceId)
+      ? selectedResourceId
+      : resources.find((r) => !r.metadata?.internal && !r.name.startsWith("__"))?.id ??
+        resources[0]?.id) ?? null;
   const [messages, setMessages] = useState<Message[]>([]);
   const [nextCursor, setNextCursor] = useState<string | null>(null);
   const [selectedIdx, setSelectedIdx] = useState<number | null>(null);
@@ -29,7 +34,7 @@ export function MessagesTab({ session }: { session: ConnectedSessionInfo }) {
   const browseCap = session.capabilities.browse;
 
   const fetchPage = async (cursor: string | null, append: boolean) => {
-    if (!selectedResourceId) return;
+    if (!effectiveResourceId) return;
     setLoading(true);
     try {
       let start: BrowseStart | null = null;
@@ -43,7 +48,7 @@ export function MessagesTab({ session }: { session: ConnectedSessionInfo }) {
           start = { kind: "timestamp", timestamp_ms: ms };
         }
       }
-      const page = await api.browseMessages(session.connection_id, selectedResourceId, {
+      const page = await api.browseMessages(session.connection_id, effectiveResourceId, {
         cursor,
         limit: 100,
         start,
@@ -59,17 +64,21 @@ export function MessagesTab({ session }: { session: ConnectedSessionInfo }) {
   };
 
   useEffect(() => {
-    if (selectedResourceId) {
+    if (effectiveResourceId) {
       fetchPage(null, false);
     } else {
       setMessages([]);
       setNextCursor(null);
       setSelectedIdx(null);
     }
-  }, [session.connection_id, selectedResourceId]);
+  }, [session.connection_id, effectiveResourceId]);
 
-  if (!selectedResourceId) {
-    return <div className="empty-state">Select a resource in the left sidebar to browse messages.</div>;
+  if (!effectiveResourceId) {
+    return (
+      <div className="empty-state">
+        No resources found on this connection. Refresh or create a resource first.
+      </div>
+    );
   }
 
   return (
@@ -87,7 +96,7 @@ export function MessagesTab({ session }: { session: ConnectedSessionInfo }) {
         <select
           className="select mono"
           style={{ maxWidth: 240 }}
-          value={selectedResourceId}
+          value={effectiveResourceId}
           onChange={(e) => selectResource(e.target.value)}
         >
           {resources.map((r) => (

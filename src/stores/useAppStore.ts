@@ -96,9 +96,18 @@ export const useAppStore = create<AppState>((set, get) => ({
   },
 
   selectConnection: (id) => {
+    const existing = get().resourcesByConn[id] ?? [];
+    const firstUser =
+      existing.find(
+        (r) =>
+          !r.metadata?.internal &&
+          !r.name.startsWith("__") &&
+          r.name !== "_schemas" &&
+          !r.name.startsWith("_confluent")
+      ) ?? existing[0];
     set({
       activeConnectionId: id,
-      selectedResourceId: null,
+      selectedResourceId: firstUser?.id ?? null,
       activeTab: "overview",
     });
   },
@@ -162,11 +171,17 @@ export const useAppStore = create<AppState>((set, get) => ({
             r.name !== "_schemas" &&
             !r.name.startsWith("_confluent")
         ) ?? all[0];
-      set((s) => ({
-        resourcesByConn: { ...s.resourcesByConn, [connectionId]: all },
-        selectedResourceId:
-          s.selectedResourceId ?? firstUserResource?.id ?? null,
-      }));
+      set((s) => {
+        const stillValid =
+          s.selectedResourceId &&
+          all.some((r) => r.id === s.selectedResourceId);
+        return {
+          resourcesByConn: { ...s.resourcesByConn, [connectionId]: all },
+          selectedResourceId: stillValid
+            ? s.selectedResourceId
+            : firstUserResource?.id ?? null,
+        };
+      });
     } catch (e) {
       set({ errorBanner: extractErrorMessage(e) });
     }

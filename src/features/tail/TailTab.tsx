@@ -12,6 +12,11 @@ const RING_BUFFER_CAP = 5000;
 export function TailTab({ session }: { session: ConnectedSessionInfo }) {
   const { resourcesByConn, selectedResourceId, selectResource, setError } = useAppStore();
   const resources = resourcesByConn[session.connection_id] ?? [];
+  const effectiveResourceId =
+    (selectedResourceId && resources.some((r) => r.id === selectedResourceId)
+      ? selectedResourceId
+      : resources.find((r) => !r.metadata?.internal && !r.name.startsWith("__"))?.id ??
+        resources[0]?.id) ?? null;
   const tailCap = session.capabilities.tail;
   const startPoints = tailCap?.start_points ?? ["latest"];
 
@@ -44,10 +49,14 @@ export function TailTab({ session }: { session: ConnectedSessionInfo }) {
         api.stopTail(tailIdRef.current).catch(() => {});
       }
     };
-  }, [session.connection_id, selectedResourceId]);
+  }, [session.connection_id, effectiveResourceId]);
 
-  if (!selectedResourceId) {
-    return <div className="empty-state">Select a resource in the left sidebar to live-tail.</div>;
+  if (!effectiveResourceId) {
+    return (
+      <div className="empty-state">
+        No resources found on this connection. Refresh or create a resource first.
+      </div>
+    );
   }
 
   const buildStartPoint = (): StartPoint => {
@@ -75,7 +84,7 @@ export function TailTab({ session }: { session: ConnectedSessionInfo }) {
       setDroppedWhilePaused(0);
       const id = await api.startTail(
         session.connection_id,
-        selectedResourceId,
+        effectiveResourceId,
         {
           start: buildStartPoint(),
           filter: {
@@ -133,7 +142,7 @@ export function TailTab({ session }: { session: ConnectedSessionInfo }) {
           className="select mono"
           style={{ maxWidth: 220 }}
           disabled={!!tailId}
-          value={selectedResourceId}
+          value={effectiveResourceId}
           onChange={(e) => selectResource(e.target.value)}
         >
           {resources.map((r) => (
