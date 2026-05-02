@@ -3,7 +3,6 @@ import {
   Activity,
   Database,
   Edit2,
-  FileArchive,
   Folder,
   Layers,
   ListTree,
@@ -22,7 +21,6 @@ import { ConfirmDialog } from "./components/ConfirmDialog";
 import { ConnectionModal } from "./components/ConnectionModal";
 import { ConsumersTab } from "./features/consumers/ConsumersTab";
 import { FailuresTab } from "./features/failures/FailuresTab";
-import { FixturesTab } from "./features/fixtures/FixturesTab";
 import { MessagesTab } from "./features/messages/MessagesTab";
 import { OverviewTab } from "./features/overview/OverviewTab";
 import { ResourcesTab } from "./features/resources/ResourcesTab";
@@ -97,7 +95,6 @@ export function App() {
     if (caps.failure_store) {
       tabs.push({ id: "failures", label: "Dead Letters", icon: <ShieldAlert size={13} /> });
     }
-    tabs.push({ id: "fixtures", label: "Fixtures", icon: <FileArchive size={13} /> });
     if (caps.topology) {
       tabs.push({ id: "topology", label: "Topology", icon: <Network size={13} /> });
     }
@@ -297,7 +294,6 @@ export function App() {
             {activeTab === "messages" && <MessagesTab session={activeSession} />}
             {activeTab === "tail" && <TailTab session={activeSession} />}
             {activeTab === "failures" && <FailuresTab session={activeSession} />}
-            {activeTab === "fixtures" && <FixturesTab session={activeSession} />}
             {activeTab === "topology" && <TopologyTab session={activeSession} />}
           </div>
         )}

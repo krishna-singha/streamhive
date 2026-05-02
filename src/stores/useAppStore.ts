@@ -14,7 +14,6 @@ export type MainTabId =
   | "messages"
   | "tail"
   | "failures"
-  | "fixtures"
   | "topology";
 
 interface AppState {
