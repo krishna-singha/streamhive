@@ -27,6 +27,9 @@ export function ConsumersTab({ session }: { session: ConnectedSessionInfo }) {
   const [resetArg, setResetArg] = useState("");
   const [confirmReset, setConfirmReset] = useState(false);
 
+  const isInternalGroup = (id: string) =>
+    id.startsWith("__") || id.startsWith("_confluent");
+
   const userTopics = useMemo(
     () =>
       (resourcesByConn[session.connection_id] ?? []).filter(
@@ -140,7 +143,7 @@ export function ConsumersTab({ session }: { session: ConnectedSessionInfo }) {
               <button className="btn" onClick={() => handleDescribe(details.id)}>
                 <RefreshCw size={12} /> Refresh
               </button>
-              {!session.read_only && (
+              {!session.read_only && !isInternalGroup(details.id) && (
                 <button
                   className="btn btn-danger"
                   onClick={() => setConfirmDelete(details.id)}
@@ -242,7 +245,7 @@ export function ConsumersTab({ session }: { session: ConnectedSessionInfo }) {
               </div>
 
               {/* Reset / Edit Offsets */}
-              {!session.read_only && (
+              {!session.read_only && !isInternalGroup(details.id) && (
                 <div className="card">
                   <div style={{ fontWeight: 600, fontSize: 13, marginBottom: 8 }}>
                     Reset / Edit Offsets
@@ -433,7 +436,16 @@ export function ConsumersTab({ session }: { session: ConnectedSessionInfo }) {
                     onClick={() => handleDescribe(g.id)}
                     style={{ borderBottom: "1px solid var(--border)", cursor: "pointer" }}
                   >
-                    <td className="mono" style={{ padding: "7px 12px", fontWeight: 500 }}>{g.id}</td>
+                    <td className="mono" style={{ padding: "7px 12px", fontWeight: 500 }}>
+                      <span style={{ display: "inline-flex", alignItems: "center", gap: 6 }}>
+                        {g.id}
+                        {isInternalGroup(g.id) && (
+                          <span className="badge badge-amber" style={{ fontSize: 10 }}>
+                            internal
+                          </span>
+                        )}
+                      </span>
+                    </td>
                     <td style={{ padding: "7px 12px" }}>
                       <span className={`badge ${g.state.toLowerCase() === "stable" ? "badge-green" : ""}`}>
                         {g.state || "—"}
@@ -447,7 +459,7 @@ export function ConsumersTab({ session }: { session: ConnectedSessionInfo }) {
                       style={{ padding: "4px 10px", textAlign: "right", position: "relative" }}
                       onClick={(e) => e.stopPropagation()}
                     >
-                      {!session.read_only && (
+                      {!session.read_only && !isInternalGroup(g.id) && (
                         <>
                           <button
                             className="btn-icon"
