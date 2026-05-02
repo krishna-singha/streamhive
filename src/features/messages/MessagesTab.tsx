@@ -8,7 +8,8 @@ import type { BrowseStart, ConnectedSessionInfo, Message } from "../../types/str
 import { bytesToUtf8, formatTimestamp } from "../../utils/payload";
 
 export function MessagesTab({ session }: { session: ConnectedSessionInfo }) {
-  const { selectedResourceId, setError } = useAppStore();
+  const { resourcesByConn, selectedResourceId, selectResource, setError } = useAppStore();
+  const resources = resourcesByConn[session.connection_id] ?? [];
   const [messages, setMessages] = useState<Message[]>([]);
   const [nextCursor, setNextCursor] = useState<string | null>(null);
   const [selectedIdx, setSelectedIdx] = useState<number | null>(null);
@@ -83,7 +84,18 @@ export function MessagesTab({ session }: { session: ConnectedSessionInfo }) {
       )}
 
       <div className="toolbar">
-        <span className="badge badge-blue mono">{selectedResourceId}</span>
+        <select
+          className="select mono"
+          style={{ maxWidth: 240 }}
+          value={selectedResourceId}
+          onChange={(e) => selectResource(e.target.value)}
+        >
+          {resources.map((r) => (
+            <option key={r.id} value={r.id}>
+              {r.name}
+            </option>
+          ))}
+        </select>
         <select
           className="select"
           value={startKind}

@@ -155,10 +155,18 @@ export const useAppStore = create<AppState>((set, get) => ({
         if (!page.next_cursor || all.length >= 2000) break;
         cursor = page.next_cursor;
       }
+      const firstUserResource =
+        all.find(
+          (r) =>
+            !r.metadata?.internal &&
+            !r.name.startsWith("__") &&
+            r.name !== "_schemas" &&
+            !r.name.startsWith("_confluent")
+        ) ?? all[0];
       set((s) => ({
         resourcesByConn: { ...s.resourcesByConn, [connectionId]: all },
         selectedResourceId:
-          s.selectedResourceId ?? all[0]?.id ?? null,
+          s.selectedResourceId ?? firstUserResource?.id ?? null,
       }));
     } catch (e) {
       set({ errorBanner: extractErrorMessage(e) });

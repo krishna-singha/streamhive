@@ -1215,6 +1215,12 @@ impl Publisher for KafkaConnector {
         target: &ResourceId,
         message: NewMessage,
     ) -> connector_sdk::Result<PublishResult> {
+        if is_internal_topic(target.as_str()) {
+            return Err(ConnectorError::new(
+                ConnectorErrorKind::InvalidRequest,
+                format!("Cannot publish directly to internal topic '{}'", target.as_str()),
+            ));
+        }
         let mut headers = OwnedHeaders::new();
         for h in &message.headers {
             headers = headers.insert(rdkafka::message::Header {

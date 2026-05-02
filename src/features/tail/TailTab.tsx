@@ -10,7 +10,8 @@ import { bytesToUtf8, formatTimestamp } from "../../utils/payload";
 const RING_BUFFER_CAP = 5000;
 
 export function TailTab({ session }: { session: ConnectedSessionInfo }) {
-  const { selectedResourceId, setError } = useAppStore();
+  const { resourcesByConn, selectedResourceId, selectResource, setError } = useAppStore();
+  const resources = resourcesByConn[session.connection_id] ?? [];
   const tailCap = session.capabilities.tail;
   const startPoints = tailCap?.start_points ?? ["latest"];
 
@@ -128,6 +129,19 @@ export function TailTab({ session }: { session: ConnectedSessionInfo }) {
       )}
 
       <div className="toolbar">
+        <select
+          className="select mono"
+          style={{ maxWidth: 220 }}
+          disabled={!!tailId}
+          value={selectedResourceId}
+          onChange={(e) => selectResource(e.target.value)}
+        >
+          {resources.map((r) => (
+            <option key={r.id} value={r.id}>
+              {r.name}
+            </option>
+          ))}
+        </select>
         <span className="badge badge-blue">Mode: {tailCap?.mode ?? "read_only"}</span>
         <select
           className="select"
