@@ -543,6 +543,57 @@ pub async fn list_consumer_groups(
 }
 
 #[tauri::command]
+pub async fn describe_consumer_group(
+    state: State<'_, AppState>,
+    connection_id: String,
+    group_id: String,
+) -> connector_sdk::Result<connector_sdk::ConsumerGroupDetails> {
+    let session = state.get_session(&connection_id)?;
+    with_timeout(
+        REQUEST_TIMEOUT,
+        session.connector.describe_consumer_group(&group_id),
+    )
+    .await
+}
+
+#[tauri::command]
+pub async fn delete_consumer_group(
+    state: State<'_, AppState>,
+    connection_id: String,
+    group_id: String,
+) -> connector_sdk::Result<()> {
+    let session = state.get_session(&connection_id)?;
+    if session.file.read_only {
+        return Err(ConnectorError::read_only("delete_consumer_group"));
+    }
+    with_timeout(
+        REQUEST_TIMEOUT,
+        session.connector.delete_consumer_group(&group_id),
+    )
+    .await
+}
+
+#[tauri::command]
+pub async fn reset_consumer_group_offsets(
+    state: State<'_, AppState>,
+    connection_id: String,
+    group_id: String,
+    request: connector_sdk::ResetOffsetsRequest,
+) -> connector_sdk::Result<()> {
+    let session = state.get_session(&connection_id)?;
+    if session.file.read_only {
+        return Err(ConnectorError::read_only("reset_consumer_group_offsets"));
+    }
+    with_timeout(
+        REQUEST_TIMEOUT,
+        session
+            .connector
+            .reset_consumer_group_offsets(&group_id, request),
+    )
+    .await
+}
+
+#[tauri::command]
 pub async fn describe_broker(
     state: State<'_, AppState>,
     connection_id: String,

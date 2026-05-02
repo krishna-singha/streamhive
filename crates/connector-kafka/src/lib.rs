@@ -3,11 +3,13 @@ use connector_sdk::{
     AttentionItem, BrokerDetails, BrowseCapability, BrowseMode, BrowseQuery, BrowseStart, Browser,
     CapabilitySet, CompiledTailFilter, ConfigEntry, ConfigField, ConfigSchema, ConnectionInfo,
     Connector, ConnectorConfig,
-    ConnectorError, ConnectorErrorKind, ConnectorFactory, ConnectorMetadata, ConsumerGroupSummary, CreateResource,
+    ConnectorError, ConnectorErrorKind, ConnectorFactory, ConnectorMetadata, ConsumerGroupDetails,
+    ConsumerGroupMember, ConsumerGroupPartitionOffset, ConsumerGroupSummary, CreateResource,
     FailedItem, FailedPage, FailureMapping, FailureStore, FailureStoreInfo, FieldKind,
     FilterCapability, Header, Health, ItemOutcome, ItemResult, Message, MessagePage,
-    MessagePosition, MessageRef, NewMessage, NodeRole, OverviewData, OverviewStat, OverviewTable, Page, PageRequest, PublishResult,
-    Publisher, Resource, ResourceCreate, ResourceDelete, ResourceDetails, ResourceDiscovery,
+    MessagePosition, MessageRef, NewMessage, NodeRole, OffsetResetTarget, OverviewData,
+    OverviewStat, OverviewTable, Page, PageRequest, PublishResult, Publisher, ResetOffsetsRequest,
+    Resource, ResourceCreate, ResourceDelete, ResourceDetails, ResourceDiscovery,
     ResourceId, ResourceKind, ResourcePage, ResourcePurge, ResourceUpdate, RetryOptions, Secrets,
     StartPoint,
     StartPointKind, TailCapability, TailEvent, TailHandle, TailMode, TailOptions, Tailer,
@@ -20,7 +22,7 @@ use rdkafka::{
     },
     client::DefaultClientContext,
     config::ClientConfig,
-    consumer::{BaseConsumer, Consumer, StreamConsumer},
+    consumer::{BaseConsumer, CommitMode, Consumer, StreamConsumer},
     message::{Headers, Message as KafkaMessage, OwnedHeaders},
     producer::{FutureProducer, FutureRecord},
     Offset, TopicPartitionList,
@@ -630,6 +632,186 @@ impl Connector for KafkaConnector {
                 .collect();
             groups.sort_by(|a, b| a.id.cmp(&b.id));
             Ok(groups)
+        })
+        .await
+        .map_err(|e| ConnectorError::new(ConnectorErrorKind::Other, e.to_string()))?
+    }
+
+    async fn describe_consumer_group(
+        &self,
+        group_id: &str,
+    ) -> connector_sdk::Result<ConsumerGroupDetails> {
+        let mut cfg = self.base_config();
+        cfg.set("group.id", group_id);
+        cfg.set("enable.auto.commit", "false");
+        let group_consumer: BaseConsumer = cfg
+            .create()
+            .map_err(|e| ConnectorError::new(ConnectorErrorKind::Connection, e.to_string()))?;
+        let gid = group_id.to_string();
+
+        tokio::task::spawn_blocking(move || {
+            let list = group_consumer
+                .fetch_group_list(Some(&gid), OP_TIMEOUT)
+                .map_err(|e| ConnectorError::new(ConnectorErrorKind::Broker, e.to_string()))?;
+            let grp = list.groups().first().ok_or_else(|| {
+                ConnectorError::new(
+                    ConnectorErrorKind::NotFound,
+                    format!("Consumer group '{gid}' not found"),
+                )
+            })?;
+
+            let members: Vec<ConsumerGroupMember> = grp
+                .members()
+                .iter()
+                .map(|m| ConsumerGroupMember {
+                    member_id: m.id().to_string(),
+                    client_id: m.client_id().to_string(),
+                    client_host: m.client_host().to_string(),
+                    assignments: m
+                        .assignment()
+                        .map(|a| vec![format!("{} bytes", a.len())])
+                        .unwrap_or_default(),
+                })
+                .collect();
+
+            // Fetch committed offsets across user topics
+            let meta = group_consumer
+                .fetch_metadata(None, OP_TIMEOUT)
+                .map_err(|e| ConnectorError::new(ConnectorErrorKind::Broker, e.to_string()))?;
+            let mut tpl = TopicPartitionList::new();
+            for t in meta.topics() {
+                if is_internal_topic(t.name()) {
+                    continue;
+                }
+                for p in t.partitions() {
+                    let _ = tpl.add_partition(t.name(), p.id());
+                }
+            }
+            let committed = group_consumer
+                .committed_offsets(tpl, OP_TIMEOUT)
+                .unwrap_or_else(|_| TopicPartitionList::new());
+
+            let mut offsets = Vec::new();
+            for elem in committed.elements() {
+                if let Offset::Offset(comm) = elem.offset() {
+                    let (low, high) = group_consumer
+                        .fetch_watermarks(elem.topic(), elem.partition(), OP_TIMEOUT)
+                        .unwrap_or((0, 0));
+                    offsets.push(ConsumerGroupPartitionOffset {
+                        topic: elem.topic().to_string(),
+                        partition: elem.partition(),
+                        committed_offset: Some(comm),
+                        earliest_offset: low,
+                        latest_offset: high,
+                        lag: Some((high - comm).max(0)),
+                    });
+                }
+            }
+            offsets.sort_by(|a, b| a.topic.cmp(&b.topic).then(a.partition.cmp(&b.partition)));
+
+            Ok(ConsumerGroupDetails {
+                id: grp.name().to_string(),
+                state: grp.state().to_string(),
+                protocol_type: grp.protocol_type().to_string(),
+                protocol: grp.protocol().to_string(),
+                members,
+                offsets,
+            })
+        })
+        .await
+        .map_err(|e| ConnectorError::new(ConnectorErrorKind::Other, e.to_string()))?
+    }
+
+    async fn delete_consumer_group(&self, group_id: &str) -> connector_sdk::Result<()> {
+        let res = self
+            .admin
+            .delete_groups(
+                &[group_id],
+                &AdminOptions::new().request_timeout(Some(OP_TIMEOUT)),
+            )
+            .await
+            .map_err(|e| ConnectorError::new(ConnectorErrorKind::Broker, e.to_string()))?;
+        for r in res {
+            if let Err((_, code)) = r {
+                return Err(ConnectorError::new(
+                    ConnectorErrorKind::Broker,
+                    format!("Failed to delete consumer group: {code}"),
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    async fn reset_consumer_group_offsets(
+        &self,
+        group_id: &str,
+        request: ResetOffsetsRequest,
+    ) -> connector_sdk::Result<()> {
+        let mut cfg = self.base_config();
+        cfg.set("group.id", group_id);
+        cfg.set("enable.auto.commit", "false");
+        let group_consumer: BaseConsumer = cfg
+            .create()
+            .map_err(|e| ConnectorError::new(ConnectorErrorKind::Connection, e.to_string()))?;
+
+        tokio::task::spawn_blocking(move || {
+            let meta = group_consumer
+                .fetch_metadata(Some(&request.topic), OP_TIMEOUT)
+                .map_err(|e| ConnectorError::new(ConnectorErrorKind::Broker, e.to_string()))?;
+            let topic = meta.topics().first().ok_or_else(|| {
+                ConnectorError::new(ConnectorErrorKind::NotFound, "Topic not found")
+            })?;
+
+            let mut tpl = TopicPartitionList::new();
+            for p in topic.partitions() {
+                if let Some(req_p) = request.partition {
+                    if p.id() != req_p {
+                        continue;
+                    }
+                }
+                let (low, high) = group_consumer
+                    .fetch_watermarks(&request.topic, p.id(), OP_TIMEOUT)
+                    .unwrap_or((0, 0));
+                let target_offset = match request.target {
+                    OffsetResetTarget::Earliest => low,
+                    OffsetResetTarget::Latest => high,
+                    OffsetResetTarget::Offset { offset } => offset.clamp(low, high),
+                    OffsetResetTarget::Timestamp { timestamp_ms } => {
+                        let mut ts_tpl = TopicPartitionList::new();
+                        let _ = ts_tpl.add_partition_offset(
+                            &request.topic,
+                            p.id(),
+                            Offset::Offset(timestamp_ms),
+                        );
+                        group_consumer
+                            .offsets_for_times(ts_tpl, OP_TIMEOUT)
+                            .ok()
+                            .and_then(|res| {
+                                res.elements().into_iter().next().and_then(|e| match e.offset() {
+                                    Offset::Offset(o) => Some(o),
+                                    _ => None,
+                                })
+                            })
+                            .unwrap_or(high)
+                    }
+                };
+                let _ = tpl.add_partition_offset(
+                    &request.topic,
+                    p.id(),
+                    Offset::Offset(target_offset),
+                );
+            }
+
+            if tpl.count() == 0 {
+                return Err(ConnectorError::new(
+                    ConnectorErrorKind::InvalidRequest,
+                    "No matching partitions found",
+                ));
+            }
+            group_consumer
+                .commit(&tpl, CommitMode::Sync)
+                .map_err(|e| ConnectorError::new(ConnectorErrorKind::Broker, e.to_string()))?;
+            Ok(())
         })
         .await
         .map_err(|e| ConnectorError::new(ConnectorErrorKind::Other, e.to_string()))?

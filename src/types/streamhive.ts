@@ -202,6 +202,43 @@ export interface ConsumerGroupSummary {
   members: number;
 }
 
+export interface ConsumerGroupMember {
+  member_id: string;
+  client_id: string;
+  client_host: string;
+  assignments: string[];
+}
+
+export interface ConsumerGroupPartitionOffset {
+  topic: string;
+  partition: number;
+  committed_offset?: number | null;
+  earliest_offset: number;
+  latest_offset: number;
+  lag?: number | null;
+}
+
+export interface ConsumerGroupDetails {
+  id: string;
+  state: string;
+  protocol_type: string;
+  protocol: string;
+  members: ConsumerGroupMember[];
+  offsets: ConsumerGroupPartitionOffset[];
+}
+
+export type OffsetResetTarget =
+  | { kind: "earliest" }
+  | { kind: "latest" }
+  | { kind: "offset"; offset: number }
+  | { kind: "timestamp"; timestamp_ms: number };
+
+export interface ResetOffsetsRequest {
+  topic: string;
+  partition?: number | null;
+  target: OffsetResetTarget;
+}
+
 export interface ConfigEntry {
   name: string;
   value?: string | null;

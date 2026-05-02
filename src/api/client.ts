@@ -207,6 +207,29 @@ export const api = {
       connectionId,
     }),
 
+  describeConsumerGroup: (connectionId: string, groupId: string) =>
+    invoke<import("../types/streamhive").ConsumerGroupDetails>("describe_consumer_group", {
+      connectionId,
+      groupId,
+    }),
+
+  deleteConsumerGroup: (connectionId: string, groupId: string) =>
+    invoke<void>("delete_consumer_group", {
+      connectionId,
+      groupId,
+    }),
+
+  resetConsumerGroupOffsets: (
+    connectionId: string,
+    groupId: string,
+    request: import("../types/streamhive").ResetOffsetsRequest
+  ) =>
+    invoke<void>("reset_consumer_group_offsets", {
+      connectionId,
+      groupId,
+      request,
+    }),
+
   describeBroker: (connectionId: string, brokerId: string) =>
     invoke<import("../types/streamhive").BrokerDetails>("describe_broker", {
       connectionId,

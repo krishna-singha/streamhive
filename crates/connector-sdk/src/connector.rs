@@ -128,6 +128,55 @@ pub struct ConsumerGroupSummary {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ConsumerGroupMember {
+    pub member_id: String,
+    pub client_id: String,
+    pub client_host: String,
+    pub assignments: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ConsumerGroupPartitionOffset {
+    pub topic: String,
+    pub partition: i32,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub committed_offset: Option<i64>,
+    pub earliest_offset: i64,
+    pub latest_offset: i64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub lag: Option<i64>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ConsumerGroupDetails {
+    pub id: String,
+    pub state: String,
+    pub protocol_type: String,
+    pub protocol: String,
+    #[serde(default)]
+    pub members: Vec<ConsumerGroupMember>,
+    #[serde(default)]
+    pub offsets: Vec<ConsumerGroupPartitionOffset>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum OffsetResetTarget {
+    Earliest,
+    Latest,
+    Offset { offset: i64 },
+    Timestamp { timestamp_ms: i64 },
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ResetOffsetsRequest {
+    pub topic: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub partition: Option<i32>,
+    pub target: OffsetResetTarget,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct BrokerDetails {
     pub id: String,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -201,6 +250,22 @@ pub trait Connector: Send + Sync {
 
     async fn list_consumer_groups(&self) -> Result<Vec<ConsumerGroupSummary>> {
         Ok(vec![])
+    }
+
+    async fn describe_consumer_group(&self, _group_id: &str) -> Result<ConsumerGroupDetails> {
+        Err(crate::error::ConnectorError::unsupported("describe_consumer_group"))
+    }
+
+    async fn delete_consumer_group(&self, _group_id: &str) -> Result<()> {
+        Err(crate::error::ConnectorError::unsupported("delete_consumer_group"))
+    }
+
+    async fn reset_consumer_group_offsets(
+        &self,
+        _group_id: &str,
+        _request: ResetOffsetsRequest,
+    ) -> Result<()> {
+        Err(crate::error::ConnectorError::unsupported("reset_consumer_group_offsets"))
     }
 
     async fn describe_broker(&self, _broker_id: &str) -> Result<BrokerDetails> {
