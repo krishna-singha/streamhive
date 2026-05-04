@@ -34,6 +34,16 @@ export function ResourcesTab({ session }: { session: ConnectedSessionInfo }) {
     r.name === "_schemas" ||
     r.name.startsWith("_confluent");
 
+  const isDlq = (r: Resource) => {
+    const lower = r.name.toLowerCase();
+    return (
+      !isInternal(r) &&
+      [".dlq", "-dlq", "_dlq", ".dead", "-dead", ".dlt"].some((sfx) =>
+        lower.endsWith(sfx)
+      )
+    );
+  };
+
   const filtered = useMemo(() => {
     const q = filter.trim().toLowerCase();
     return resources.filter((r) => {
@@ -440,6 +450,11 @@ export function ResourcesTab({ session }: { session: ConnectedSessionInfo }) {
                         {internal && (
                           <span className="badge badge-amber" style={{ fontSize: 10 }}>
                             internal
+                          </span>
+                        )}
+                        {isDlq(r) && (
+                          <span className="badge badge-red" style={{ fontSize: 10 }}>
+                            dlq
                           </span>
                         )}
                       </span>
