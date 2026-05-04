@@ -10,7 +10,7 @@ import type {
   FailureStoreInfo,
   ItemResult,
 } from "../../types/streamhive";
-import { bytesToUtf8 } from "../../utils/payload";
+import { bytesToUtf8, formatTimestamp } from "../../utils/payload";
 
 export function FailuresTab({ session }: { session: ConnectedSessionInfo }) {
   const { resourcesByConn, setError, setStatus } = useAppStore();
@@ -199,35 +199,62 @@ export function FailuresTab({ session }: { session: ConnectedSessionInfo }) {
           ) : items.length === 0 ? (
             <div className="empty-state">No failed items in this failure store.</div>
           ) : (
-            items.map((item) => (
+            <>
               <div
-                key={item.reference.id}
-                className={`msg-row ${
-                  inspected?.reference.id === item.reference.id ? "selected" : ""
-                }`}
-                style={{ gridTemplateColumns: "28px 110px 140px 1fr" }}
-                onClick={() => setInspected(item)}
+                className="msg-row msg-header"
+                style={{ gridTemplateColumns: "28px 110px 150px 155px 1fr" }}
               >
                 <input
                   type="checkbox"
-                  checked={!!selectedIds[item.reference.id]}
-                  onClick={(e) => e.stopPropagation()}
-                  onChange={(e) =>
-                    setSelectedIds((prev) => ({
-                      ...prev,
-                      [item.reference.id]: e.target.checked,
-                    }))
-                  }
+                  checked={items.length > 0 && selectedRefs.length === items.length}
+                  onChange={(e) => {
+                    if (e.target.checked) {
+                      const all: Record<string, boolean> = {};
+                      for (const it of items) all[it.reference.id] = true;
+                      setSelectedIds(all);
+                    } else {
+                      setSelectedIds({});
+                    }
+                  }}
                 />
-                <span className="mono truncate">{item.reference.id}</span>
-                <span className="truncate" style={{ color: "#fca5a5" }}>
-                  {item.reason ?? "Unknown error"}
-                </span>
-                <span className="mono truncate">
-                  {bytesToUtf8(item.message.payload.slice(0, 120))}
-                </span>
+                <span>ID / Pos</span>
+                <span>Reason</span>
+                <span>Timestamp</span>
+                <span>Payload Preview</span>
               </div>
-            ))
+              {items.map((item) => (
+                <div
+                  key={item.reference.id}
+                  className={`msg-row ${
+                    inspected?.reference.id === item.reference.id ? "selected" : ""
+                  }`}
+                  style={{ gridTemplateColumns: "28px 110px 150px 155px 1fr" }}
+                  onClick={() => setInspected(item)}
+                >
+                  <input
+                    type="checkbox"
+                    checked={!!selectedIds[item.reference.id]}
+                    onClick={(e) => e.stopPropagation()}
+                    onChange={(e) =>
+                      setSelectedIds((prev) => ({
+                        ...prev,
+                        [item.reference.id]: e.target.checked,
+                      }))
+                    }
+                  />
+                  <span className="mono truncate">{item.reference.id}</span>
+                  <span className="truncate" style={{ color: "#fca5a5" }}>
+                    {item.reason ?? "—"}
+                  </span>
+                  <span className="mono truncate" style={{ color: "var(--text-muted)" }}>
+                    {formatTimestamp(item.message.timestamp)}
+                  </span>
+                  <span className="mono truncate">
+                    {bytesToUtf8(item.message.payload.slice(0, 120))}
+                  </span>
+                </div>
+              ))}
+            </>
           )}
         </div>
         <PayloadInspector message={inspected?.message ?? null} />
