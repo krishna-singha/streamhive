@@ -303,7 +303,7 @@ impl Connector for KafkaConnector {
             }),
             delivery_control: false,
             consumer_groups: true,
-            failure_store: !self.failure_mappings.is_empty(),
+            failure_store: true,
             topology: true,
             jobs: false,
         }
@@ -992,11 +992,7 @@ impl Connector for KafkaConnector {
         Some(self)
     }
     fn as_failure_store(&self) -> Option<&dyn FailureStore> {
-        if self.failure_mappings.is_empty() {
-            None
-        } else {
-            Some(self)
-        }
+        Some(self)
     }
     fn as_topology_provider(&self) -> Option<&dyn TopologyProvider> {
         Some(self)
@@ -1687,7 +1683,7 @@ impl Tailer for KafkaConnector {
 #[async_trait]
 impl FailureStore for KafkaConnector {
     async fn list_failure_stores(&self) -> connector_sdk::Result<Vec<FailureStoreInfo>> {
-        Ok(self
+        let mut stores: Vec<FailureStoreInfo> = self
             .failure_mappings
             .iter()
             .map(|m| FailureStoreInfo {
@@ -1697,7 +1693,58 @@ impl FailureStore for KafkaConnector {
                 native: false,
                 count: None,
             })
-            .collect())
+            .collect();
+
+        let existing: std::collections::HashSet<String> =
+            stores.iter().map(|s| s.id.as_str().to_string()).collect();
+
+        let consumer = self.standalone_consumer()?;
+        if let Ok(Ok(auto_stores)) = tokio::task::spawn_blocking(move || {
+            let meta = consumer.fetch_metadata(None, OP_TIMEOUT)?;
+            let topic_names: std::collections::HashSet<String> = meta
+                .topics()
+                .iter()
+                .map(|t| t.name().to_string())
+                .collect();
+            let mut found = Vec::new();
+            for name in &topic_names {
+                if existing.contains(name) || is_internal_topic(name) {
+                    continue;
+                }
+                let lower = name.to_lowercase();
+                let guessed_base = [".dlq", "-dlq", "_dlq", ".dead", "-dead", ".dlt"]
+                    .iter()
+                    .find_map(|sfx| {
+                        if lower.ends_with(sfx) {
+                            Some(name[..name.len() - sfx.len()].to_string())
+                        } else {
+                            None
+                        }
+                    });
+                if let Some(base) = guessed_base {
+                    let target = if topic_names.contains(&base) {
+                        Some(ResourceId::new(base))
+                    } else {
+                        None
+                    };
+                    found.push(FailureStoreInfo {
+                        id: ResourceId::new(name),
+                        name: name.clone(),
+                        target_resource: target,
+                        native: false,
+                        count: None,
+                    });
+                }
+            }
+            found.sort_by(|a, b| a.name.cmp(&b.name));
+            Ok::<_, rdkafka::error::KafkaError>(found)
+        })
+        .await
+        {
+            stores.extend(auto_stores);
+        }
+
+        Ok(stores)
     }
 
     async fn list_failed(

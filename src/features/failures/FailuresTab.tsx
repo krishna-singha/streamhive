@@ -13,9 +13,10 @@ import type {
 import { bytesToUtf8 } from "../../utils/payload";
 
 export function FailuresTab({ session }: { session: ConnectedSessionInfo }) {
-  const { setError, setStatus } = useAppStore();
+  const { resourcesByConn, setError, setStatus } = useAppStore();
   const [stores, setStores] = useState<FailureStoreInfo[]>([]);
   const [activeStoreId, setActiveStoreId] = useState<string | null>(null);
+  const [targetOverride, setTargetOverride] = useState<string>("");
   const [items, setItems] = useState<FailedItem[]>([]);
   const [selectedIds, setSelectedIds] = useState<Record<string, boolean>>({});
   const [inspected, setInspected] = useState<FailedItem | null>(null);
@@ -24,6 +25,14 @@ export function FailuresTab({ session }: { session: ConnectedSessionInfo }) {
   const [showConfirm, setShowConfirm] = useState(false);
   const [retrying, setRetrying] = useState(false);
   const [results, setResults] = useState<ItemResult[] | null>(null);
+
+  const targetChoices = (resourcesByConn[session.connection_id] ?? []).filter(
+    (r) =>
+      !r.metadata?.internal &&
+      !r.name.startsWith("__") &&
+      r.name !== "_schemas" &&
+      !r.name.startsWith("_confluent")
+  );
 
   const loadStores = async () => {
     try {
@@ -53,7 +62,11 @@ export function FailuresTab({ session }: { session: ConnectedSessionInfo }) {
   }, [session.connection_id]);
 
   useEffect(() => {
-    if (activeStoreId) loadItems(activeStoreId);
+    if (activeStoreId) {
+      const st = stores.find((s) => s.id === activeStoreId);
+      setTargetOverride(st?.target_resource ?? "");
+      loadItems(activeStoreId);
+    }
   }, [activeStoreId]);
 
   const selectedRefs = items
@@ -61,6 +74,7 @@ export function FailuresTab({ session }: { session: ConnectedSessionInfo }) {
     .map((i) => i.reference);
 
   const activeStore = stores.find((s) => s.id === activeStoreId);
+  const resolvedTarget = targetOverride || activeStore?.target_resource || null;
 
   const handleRetry = async () => {
     if (!activeStoreId || selectedRefs.length === 0) return;
@@ -72,7 +86,7 @@ export function FailuresTab({ session }: { session: ConnectedSessionInfo }) {
         activeStoreId,
         selectedRefs,
         {
-          target_override: activeStore?.target_resource ?? null,
+          target_override: resolvedTarget,
           delete_source: deleteSource,
           rate_per_sec: ratePerSec,
         }
@@ -95,12 +109,33 @@ export function FailuresTab({ session }: { session: ConnectedSessionInfo }) {
           value={activeStoreId ?? ""}
           onChange={(e) => setActiveStoreId(e.target.value)}
         >
-          {stores.map((s) => (
-            <option key={s.id} value={s.id}>
-              {s.name} {s.target_resource ? `→ ${s.target_resource}` : ""}
-            </option>
-          ))}
+          {stores.length === 0 ? (
+            <option value="">No DLQ stores found</option>
+          ) : (
+            stores.map((s) => (
+              <option key={s.id} value={s.id}>
+                {s.name} {s.target_resource ? `→ ${s.target_resource}` : ""}
+              </option>
+            ))
+          )}
         </select>
+
+        {stores.length > 0 && (
+          <select
+            className="select mono"
+            style={{ maxWidth: 200 }}
+            value={targetOverride}
+            onChange={(e) => setTargetOverride(e.target.value)}
+            title="Retry destination"
+          >
+            <option value="">Target: auto / default</option>
+            {targetChoices.map((r) => (
+              <option key={r.id} value={r.id}>
+                → {r.name}
+              </option>
+            ))}
+          </select>
+        )}
         <button
           className="btn"
           onClick={() => activeStoreId && loadItems(activeStoreId)}
@@ -157,7 +192,11 @@ export function FailuresTab({ session }: { session: ConnectedSessionInfo }) {
 
       <div className="split-pane">
         <div className="table-wrap">
-          {items.length === 0 ? (
+          {stores.length === 0 ? (
+            <div className="empty-state">
+              No dead-letter stores found. Add a DLQ mapping in Connection settings (e.g. orders.dlq → orders) or create a *.dlq topic.
+            </div>
+          ) : items.length === 0 ? (
             <div className="empty-state">No failed items in this failure store.</div>
           ) : (
             items.map((item) => (
@@ -198,7 +237,7 @@ export function FailuresTab({ session }: { session: ConnectedSessionInfo }) {
         <ConfirmDialog
           title="Confirm Bulk Retry (Dry Run)"
           description={`Source: ${activeStore?.name ?? "—"} → Destination: ${
-            activeStore?.target_resource ?? "configured target"
+            resolvedTarget ?? "configured target"
           }. Rate: ${ratePerSec}/s. Semantics: at-least-once (duplicates possible on crash).`}
           confirmLabel={`Retry ${selectedRefs.length} Item(s)`}
           requireText={String(selectedRefs.length)}

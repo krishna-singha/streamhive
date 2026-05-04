@@ -326,6 +326,65 @@ export function ConnectionModal() {
             );
           })}
 
+          <hr style={{ border: "none", borderTop: "1px solid var(--border)", width: "100%" }} />
+
+          <div>
+            <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: 6 }}>
+              <span style={{ fontSize: 11, color: "var(--text-muted)" }}>
+                Dead-Letter Mappings (Source DLQ → Target)
+              </span>
+              <button
+                type="button"
+                className="btn"
+                onClick={() =>
+                  setFailureMappings((prev) => [...prev, { source: "", target: "" }])
+                }
+              >
+                + Add Mapping
+              </button>
+            </div>
+            {failureMappings.map((m, idx) => (
+              <div
+                key={idx}
+                style={{ display: "grid", gridTemplateColumns: "1fr 1fr 28px", gap: 6, marginBottom: 6 }}
+              >
+                <input
+                  className="input mono"
+                  placeholder="orders.dlq"
+                  value={m.source}
+                  onChange={(e) =>
+                    setFailureMappings((prev) =>
+                      prev.map((item, i) =>
+                        i === idx ? { ...item, source: e.target.value } : item
+                      )
+                    )
+                  }
+                />
+                <input
+                  className="input mono"
+                  placeholder="orders"
+                  value={m.target}
+                  onChange={(e) =>
+                    setFailureMappings((prev) =>
+                      prev.map((item, i) =>
+                        i === idx ? { ...item, target: e.target.value } : item
+                      )
+                    )
+                  }
+                />
+                <button
+                  type="button"
+                  className="btn-icon"
+                  onClick={() =>
+                    setFailureMappings((prev) => prev.filter((_, i) => i !== idx))
+                  }
+                >
+                  ×
+                </button>
+              </div>
+            ))}
+          </div>
+
           <div style={{ display: "flex", justifyContent: "flex-end", gap: 8, marginTop: 8 }}>
             <button className="btn" onClick={closeConnectionModal}>
               Cancel
