@@ -9,12 +9,22 @@ import { bytesToUtf8, formatTimestamp } from "../../utils/payload";
 
 export function MessagesTab({ session }: { session: ConnectedSessionInfo }) {
   const { resourcesByConn, selectedResourceId, selectResource, setError } = useAppStore();
-  const resources = resourcesByConn[session.connection_id] ?? [];
+  const resources = (resourcesByConn[session.connection_id] ?? []).filter((r) => {
+    const lower = r.name.toLowerCase();
+    const internal =
+      Boolean(r.metadata?.internal) ||
+      r.name.startsWith("__") ||
+      r.name === "_schemas" ||
+      r.name.startsWith("_confluent");
+    const dlq = [".dlq", "-dlq", "_dlq", ".dead", "-dead", ".dlt"].some((sfx) =>
+      lower.endsWith(sfx)
+    );
+    return !internal && !dlq;
+  });
   const effectiveResourceId =
     (selectedResourceId && resources.some((r) => r.id === selectedResourceId)
       ? selectedResourceId
-      : resources.find((r) => !r.metadata?.internal && !r.name.startsWith("__"))?.id ??
-        resources[0]?.id) ?? null;
+      : resources[0]?.id) ?? null;
   const [messages, setMessages] = useState<Message[]>([]);
   const [nextCursor, setNextCursor] = useState<string | null>(null);
   const [selectedIdx, setSelectedIdx] = useState<number | null>(null);
