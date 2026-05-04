@@ -214,13 +214,7 @@ export function OverviewTab({ session }: { session: ConnectedSessionInfo }) {
 
       {/* Metric Cards */}
       {overview && overview.stats.length > 0 && (
-        <div
-          style={{
-            display: "grid",
-            gridTemplateColumns: "repeat(auto-fill, minmax(175px, 1fr))",
-            gap: 10,
-          }}
-        >
+        <div className="stat-grid">
           {overview.stats.map((st, idx) => {
             const color =
               st.tone === "ok"

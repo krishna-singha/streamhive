@@ -160,13 +160,7 @@ export function ConsumersTab({ session }: { session: ConnectedSessionInfo }) {
             <div className="empty-state">Loading consumer group details...</div>
           ) : details ? (
             <>
-              <div
-                style={{
-                  display: "grid",
-                  gridTemplateColumns: "repeat(auto-fill, minmax(165px, 1fr))",
-                  gap: 10,
-                }}
-              >
+              <div className="stat-grid">
                 <div className="card" style={{ padding: "10px 12px" }}>
                   <div style={{ fontSize: 11, color: "var(--text-muted)" }}>State</div>
                   <div className="mono" style={{ fontSize: 16, fontWeight: 600 }}>

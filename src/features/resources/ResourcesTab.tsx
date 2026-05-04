@@ -219,13 +219,7 @@ export function ResourcesTab({ session }: { session: ConnectedSessionInfo }) {
 
                 if (statCards.length === 0) return null;
                 return (
-                  <div
-                    style={{
-                      display: "grid",
-                      gridTemplateColumns: "repeat(auto-fill, minmax(165px, 1fr))",
-                      gap: 10,
-                    }}
-                  >
+                  <div className="stat-grid">
                     {statCards.map((sc) => (
                       <div key={sc.label} className="card" style={{ padding: "10px 12px" }}>
                         <div style={{ fontSize: 11, color: "var(--text-muted)", marginBottom: 4 }}>

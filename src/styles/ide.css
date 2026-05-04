@@ -482,6 +482,19 @@ textarea {
   border: 1px solid var(--border);
   border-radius: 6px;
   padding: 12px;
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
+.stat-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(175px, 1fr));
+  gap: 10px;
+}
+
+.stat-grid > .card {
+  padding: 10px 12px;
+  overflow: hidden;
 }
 
 .empty-state {
