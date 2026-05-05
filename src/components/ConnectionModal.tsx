@@ -52,6 +52,7 @@ export function ConnectionModal() {
           defaults[f.key] = f.default_value;
         }
       }
+      setStringListText({});
       setConfig(defaults);
       return;
     }
@@ -70,7 +71,7 @@ export function ConnectionModal() {
         setFailureMappings(res.connection.failure_mappings ?? []);
       })
       .catch((e) => setError(extractErrorMessage(e)));
-  }, [editingConnectionId]);
+  }, [editingConnectionId, connectorType, descriptors]);
 
   const handleSave = async () => {
     setSaving(true);

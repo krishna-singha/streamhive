@@ -127,13 +127,22 @@ impl ConnectorFactory for RabbitMqConnectorFactory {
 }
 
 fn extract_urls(config: &ConnectorConfig) -> connector_sdk::Result<Vec<String>> {
-    if let Some(arr) = config.settings.get("amqp_urls").and_then(|v| v.as_array()) {
-        let urls: Vec<String> = arr
-            .iter()
-            .filter_map(|v| v.as_str().map(str::trim))
-            .filter(|s| !s.is_empty())
-            .map(String::from)
-            .collect();
+    if let Some(val) = config.settings.get("amqp_urls") {
+        let urls: Vec<String> = if let Some(arr) = val.as_array() {
+            arr.iter()
+                .filter_map(|v| v.as_str().map(str::trim))
+                .filter(|s| !s.is_empty())
+                .map(String::from)
+                .collect()
+        } else if let Some(s) = val.as_str() {
+            s.split(',')
+                .map(str::trim)
+                .filter(|part| !part.is_empty())
+                .map(String::from)
+                .collect()
+        } else {
+            Vec::new()
+        };
         if !urls.is_empty() {
             return Ok(urls);
         }
