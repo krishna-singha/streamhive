@@ -1,5 +1,4 @@
 use connector_bullmq::BullMqConnectorFactory;
-use connector_fake::FakeConnectorFactory;
 use connector_kafka::KafkaConnectorFactory;
 use connector_nats::NatsConnectorFactory;
 use connector_pubsub::PubSubConnectorFactory;
@@ -27,7 +26,6 @@ impl ConnectorRegistry {
         let mut reg = Self {
             factories: BTreeMap::new(),
         };
-        reg.register(Arc::new(FakeConnectorFactory));
         reg.register(Arc::new(KafkaConnectorFactory));
         reg.register(Arc::new(RabbitMqConnectorFactory));
         reg.register(Arc::new(RedisStreamsConnectorFactory));
