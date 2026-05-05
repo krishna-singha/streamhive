@@ -29,6 +29,7 @@ export function MessagesTab({ session }: { session: ConnectedSessionInfo }) {
   const [nextCursor, setNextCursor] = useState<string | null>(null);
   const [selectedIdx, setSelectedIdx] = useState<number | null>(null);
   const [startKind, setStartKind] = useState<"earliest" | "latest" | "offset" | "timestamp">("earliest");
+  const [partitionFilter, setPartitionFilter] = useState<string>("");
   const [offsetVal, setOffsetVal] = useState("0");
   const [timestampVal, setTimestampVal] = useState("");
   const [loading, setLoading] = useState(false);
@@ -62,6 +63,7 @@ export function MessagesTab({ session }: { session: ConnectedSessionInfo }) {
         cursor,
         limit: 100,
         start,
+        partition: partitionFilter === "" ? null : Number(partitionFilter),
       });
       setMessages((prev) => (append ? [...prev, ...page.items] : page.items));
       setNextCursor(page.next_cursor ?? null);
@@ -125,6 +127,25 @@ export function MessagesTab({ session }: { session: ConnectedSessionInfo }) {
           {browseCap?.seek_offset && <option value="offset">From Offset</option>}
           {browseCap?.seek_timestamp && <option value="timestamp">From Timestamp</option>}
         </select>
+        {(() => {
+          const activeRes = resources.find((r) => r.id === effectiveResourceId);
+          const partCount = Number(activeRes?.metadata?.partitions ?? 0);
+          if (partCount <= 1) return null;
+          return (
+            <select
+              className="select mono"
+              value={partitionFilter}
+              onChange={(e) => setPartitionFilter(e.target.value)}
+            >
+              <option value="">All Partitions</option>
+              {Array.from({ length: partCount }, (_, i) => (
+                <option key={i} value={String(i)}>
+                  Partition {i}
+                </option>
+              ))}
+            </select>
+          );
+        })()}
         {startKind === "offset" && (
           <input
             className="input mono"

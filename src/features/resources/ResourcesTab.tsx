@@ -22,6 +22,8 @@ export function ResourcesTab({ session }: { session: ConnectedSessionInfo }) {
   const [loadingDetails, setLoadingDetails] = useState(false);
   const [openMenuId, setOpenMenuId] = useState<string | null>(null);
   const [openPartMenuId, setOpenPartMenuId] = useState<string | null>(null);
+  const [newPartitionCount, setNewPartitionCount] = useState<string>("");
+  const [confirmIncreaseParts, setConfirmIncreaseParts] = useState(false);
   const [confirmAction, setConfirmAction] = useState<{
     type: "delete" | "purge" | "recreate";
     resource: Resource;
@@ -58,10 +60,34 @@ export function ResourcesTab({ session }: { session: ConnectedSessionInfo }) {
     try {
       const d = await api.describeResource(session.connection_id, id);
       setDetails(d);
+      setNewPartitionCount(String(d.children.length + 1));
     } catch (e) {
       setError(extractErrorMessage(e));
     } finally {
       setLoadingDetails(false);
+    }
+  };
+
+  const handleIncreasePartitions = async () => {
+    if (!details) return;
+    setConfirmIncreaseParts(false);
+    const target = Number(newPartitionCount);
+    if (Number.isNaN(target) || target <= details.children.length) {
+      setError(`New partition count must be greater than ${details.children.length}`);
+      return;
+    }
+    try {
+      const updated = await api.updateResource(
+        session.connection_id,
+        details.resource.id,
+        { increase_partitions: target }
+      );
+      setDetails(updated);
+      setNewPartitionCount(String(updated.children.length + 1));
+      await loadResources(session.connection_id);
+      setStatus(`Increased '${details.resource.name}' to ${updated.children.length} partitions`);
+    } catch (e) {
+      setError(extractErrorMessage(e));
     }
   };
 
@@ -277,9 +303,32 @@ export function ResourcesTab({ session }: { session: ConnectedSessionInfo }) {
                       fontWeight: 600,
                       borderBottom: "1px solid var(--border)",
                       background: "var(--bg-elevated)",
+                      display: "flex",
+                      justifyContent: "space-between",
+                      alignItems: "center",
                     }}
                   >
-                    Partitions ({details.children.length})
+                    <span>Partitions ({details.children.length})</span>
+                    {!isInternal(details.resource) &&
+                      !session.read_only &&
+                      session.capabilities.resource_update && (
+                        <div style={{ display: "flex", alignItems: "center", gap: 6 }}>
+                          <input
+                            type="number"
+                            className="input mono"
+                            style={{ width: 68, padding: "3px 6px" }}
+                            min={details.children.length + 1}
+                            value={newPartitionCount}
+                            onChange={(e) => setNewPartitionCount(e.target.value)}
+                          />
+                          <button
+                            className="btn"
+                            onClick={() => setConfirmIncreaseParts(true)}
+                          >
+                            + Set Partitions
+                          </button>
+                        </div>
+                      )}
                   </div>
                   <div style={{ overflowX: "auto" }}>
                     <table style={{ width: "100%", borderCollapse: "collapse", fontSize: 12 }}>
@@ -386,6 +435,17 @@ export function ResourcesTab({ session }: { session: ConnectedSessionInfo }) {
             requireText={confirmAction.resource.name}
             onConfirm={handleConfirm}
             onCancel={() => setConfirmAction(null)}
+          />
+        )}
+
+        {confirmIncreaseParts && details && (
+          <ConfirmDialog
+            title="Increase Partition Count"
+            description={`Increase '${details.resource.name}' from ${details.children.length} to ${newPartitionCount} partitions? Partition count cannot be decreased afterward.`}
+            confirmLabel="Increase Partitions"
+            danger={false}
+            onConfirm={handleIncreasePartitions}
+            onCancel={() => setConfirmIncreaseParts(false)}
           />
         )}
       </div>

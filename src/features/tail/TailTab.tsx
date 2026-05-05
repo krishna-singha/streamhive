@@ -21,6 +21,7 @@ export function TailTab({ session }: { session: ConnectedSessionInfo }) {
   const startPoints = tailCap?.start_points ?? ["latest"];
 
   const [startKind, setStartKind] = useState<StartPointKind>(startPoints[0] ?? "latest");
+  const [partitionFilter, setPartitionFilter] = useState<string>("");
   const [startArg, setStartArg] = useState("");
   const [payloadFilter, setPayloadFilter] = useState("");
   const [keyFilter, setKeyFilter] = useState("");
@@ -87,6 +88,7 @@ export function TailTab({ session }: { session: ConnectedSessionInfo }) {
         effectiveResourceId,
         {
           start: buildStartPoint(),
+          partition: partitionFilter === "" ? null : Number(partitionFilter),
           filter: {
             key_contains: keyFilter || undefined,
             payload_contains: payloadFilter || undefined,
@@ -164,6 +166,27 @@ export function TailTab({ session }: { session: ConnectedSessionInfo }) {
             </option>
           ))}
         </select>
+        {tailCap?.partitions &&
+          (() => {
+            const activeRes = resources.find((r) => r.id === effectiveResourceId);
+            const partCount = Number(activeRes?.metadata?.partitions ?? 0);
+            if (partCount <= 1) return null;
+            return (
+              <select
+                className="select mono"
+                disabled={!!tailId}
+                value={partitionFilter}
+                onChange={(e) => setPartitionFilter(e.target.value)}
+              >
+                <option value="">All Partitions</option>
+                {Array.from({ length: partCount }, (_, i) => (
+                  <option key={i} value={String(i)}>
+                    Partition {i}
+                  </option>
+                ))}
+              </select>
+            );
+          })()}
         {(startKind === "offset" ||
           startKind === "sequence" ||
           startKind === "stream_id" ||

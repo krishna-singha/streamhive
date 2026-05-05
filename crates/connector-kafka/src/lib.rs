@@ -17,8 +17,8 @@ use connector_sdk::{
 };
 use rdkafka::{
     admin::{
-        AdminClient, AdminOptions, AlterConfig, ConfigSource, NewTopic, ResourceSpecifier,
-        TopicReplication,
+        AdminClient, AdminOptions, AlterConfig, ConfigSource, NewPartitions, NewTopic,
+        ResourceSpecifier, TopicReplication,
     },
     client::DefaultClientContext,
     config::ClientConfig,
@@ -1174,6 +1174,44 @@ impl ResourceUpdate for KafkaConnector {
         id: &ResourceId,
         request: UpdateResource,
     ) -> connector_sdk::Result<ResourceDetails> {
+        if let Some(new_total) = request
+            .options
+            .get("increase_partitions")
+            .and_then(|v| v.as_u64())
+        {
+            if is_internal_topic(id.as_str()) {
+                return Err(ConnectorError::new(
+                    ConnectorErrorKind::InvalidRequest,
+                    "Cannot alter partitions on internal topics",
+                ));
+            }
+            let current = self.describe(id).await?.children.len() as u64;
+            if new_total <= current {
+                return Err(ConnectorError::new(
+                    ConnectorErrorKind::InvalidRequest,
+                    format!("New partition count ({new_total}) must be greater than current ({current})"),
+                ));
+            }
+            let res = self
+                .admin
+                .create_partitions(
+                    &[NewPartitions::new(id.as_str(), new_total as usize)],
+                    &AdminOptions::new().request_timeout(Some(OP_TIMEOUT)),
+                )
+                .await
+                .map_err(|e| ConnectorError::new(ConnectorErrorKind::Broker, e.to_string()))?;
+            for r in res {
+                if let Err((_, code)) = r {
+                    return Err(ConnectorError::new(
+                        ConnectorErrorKind::Broker,
+                        format!("Failed to increase partitions: {code}"),
+                    ));
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(200)).await;
+            return self.describe(id).await;
+        }
+
         let Some(cfg_obj) = request.options.get("configs").and_then(|v| v.as_object()) else {
             return Err(ConnectorError::new(
                 ConnectorErrorKind::InvalidRequest,
