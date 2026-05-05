@@ -231,6 +231,37 @@ impl RabbitMqConnector {
             .await
             .map_err(|e| ConnectorError::new(ConnectorErrorKind::Broker, e.to_string()))
     }
+
+    async fn mgmt_post<B: serde::Serialize, T: for<'de> Deserialize<'de>>(
+        &self,
+        path: &str,
+        body: &B,
+    ) -> connector_sdk::Result<T> {
+        let base = self.management_url.as_ref().ok_or_else(|| {
+            ConnectorError::new(
+                ConnectorErrorKind::Unsupported,
+                "Management HTTP API URL is not configured",
+            )
+        })?;
+        let url = format!("{}{}", base.trim_end_matches('/'), path);
+        let resp = self
+            .http
+            .post(&url)
+            .basic_auth(&self.username, Some(&self.password))
+            .json(body)
+            .send()
+            .await
+            .map_err(|e| ConnectorError::new(ConnectorErrorKind::Connection, e.to_string()))?;
+        if !resp.status().is_success() {
+            return Err(ConnectorError::new(
+                ConnectorErrorKind::Broker,
+                format!("Management API returned HTTP {}", resp.status()),
+            ));
+        }
+        resp.json::<T>()
+            .await
+            .map_err(|e| ConnectorError::new(ConnectorErrorKind::Broker, e.to_string()))
+    }
 }
 
 fn inject_vhost_and_creds(url: &str, user: &str, pass: &str, vhost: &str) -> String {
@@ -739,6 +770,64 @@ impl Publisher for RabbitMqConnector {
     }
 }
 
+#[derive(Deserialize)]
+struct MgmtGetMessage {
+    #[serde(default)]
+    payload: String,
+    #[serde(default)]
+    payload_encoding: String,
+    #[serde(default)]
+    routing_key: String,
+    #[serde(default)]
+    properties: serde_json::Value,
+}
+
+fn mgmt_message_to_message(idx: usize, m: MgmtGetMessage) -> Message {
+    use base64::Engine;
+    let payload = if m.payload_encoding == "base64" {
+        base64::engine::general_purpose::STANDARD
+            .decode(m.payload.as_bytes())
+            .unwrap_or_else(|_| m.payload.into_bytes())
+    } else {
+        m.payload.into_bytes()
+    };
+    let mut headers = Vec::new();
+    if let Some(hdrs) = m.properties.get("headers").and_then(|v| v.as_object()) {
+        for (k, v) in hdrs {
+            let val_bytes = match v.as_str() {
+                Some(s) => s.as_bytes().to_vec(),
+                None => v.to_string().into_bytes(),
+            };
+            headers.push(Header {
+                key: k.clone(),
+                value: val_bytes,
+            });
+        }
+    }
+    let id = m
+        .properties
+        .get("message_id")
+        .and_then(|v| v.as_str())
+        .map(String::from)
+        .or_else(|| Some(format!("mgmt-{idx}")));
+    let timestamp = m
+        .properties
+        .get("timestamp")
+        .and_then(|v| v.as_i64())
+        .map(|t| t * 1000);
+    Message {
+        id,
+        key: Some(m.routing_key.into_bytes()),
+        headers,
+        payload,
+        timestamp,
+        position: Some(MessagePosition::Opaque {
+            value: format!("idx:{idx}"),
+        }),
+        metadata: BTreeMap::new(),
+    }
+}
+
 #[async_trait]
 impl Browser for RabbitMqConnector {
     fn browse_mode(&self) -> BrowseMode {
@@ -750,37 +839,71 @@ impl Browser for RabbitMqConnector {
         source: &ResourceId,
         query: BrowseQuery,
     ) -> connector_sdk::Result<MessagePage> {
-        let ch = self.channel().await?;
         let queue = strip_prefix(source.as_str());
         let limit = PageRequest::bounded(query.page.limit, 100);
+
+        // Prefer Management HTTP API with ackmode="ack_requeue_true" so RabbitMQ
+        // atomically peeks and requeues messages on the broker side without
+        // leaving unacked deliveries on an AMQP channel.
+        if self.management_url.is_some() {
+            let enc_vhost = urlencoding::encode(&self.vhost);
+            let enc_queue = urlencoding::encode(queue);
+            let body = serde_json::json!({
+                "count": limit,
+                "ackmode": "ack_requeue_true",
+                "encoding": "auto",
+            });
+            let mgmt_msgs: Vec<MgmtGetMessage> = self
+                .mgmt_post(&format!("/api/queues/{enc_vhost}/{enc_queue}/get"), &body)
+                .await?;
+            let items = mgmt_msgs
+                .into_iter()
+                .enumerate()
+                .map(|(idx, m)| mgmt_message_to_message(idx, m))
+                .collect();
+            return Ok(Page {
+                items,
+                next_cursor: None,
+            });
+        }
+
+        let ch = self.channel().await?;
         let mut items = Vec::new();
-        let mut tags = Vec::new();
+        let mut last_tag = None;
+        let mut get_err = None;
 
         for _ in 0..limit {
             match ch
                 .basic_get(queue, BasicGetOptions { no_ack: false })
                 .await
-                .map_err(|e| ConnectorError::new(ConnectorErrorKind::Broker, e.to_string()))?
             {
-                Some(get_res) => {
-                    tags.push(get_res.delivery_tag);
+                Ok(Some(get_res)) => {
+                    last_tag = Some(get_res.delivery_tag);
                     items.push(delivery_to_message(&get_res.delivery));
                 }
-                None => break,
+                Ok(None) => break,
+                Err(e) => {
+                    get_err = Some(ConnectorError::new(ConnectorErrorKind::Broker, e.to_string()));
+                    break;
+                }
             }
         }
 
-        // Requeue all inspected deliveries
-        for tag in tags {
+        // Always requeue all inspected deliveries so none are consumed or left unacked.
+        if let Some(tag) = last_tag {
             let _ = ch
                 .basic_nack(
                     tag,
                     BasicNackOptions {
-                        multiple: false,
+                        multiple: true,
                         requeue: true,
                     },
                 )
                 .await;
+        }
+
+        if let Some(err) = get_err {
+            return Err(err);
         }
 
         Ok(Page {
