@@ -308,6 +308,14 @@ struct MgmtExchange {
 }
 
 #[derive(Deserialize)]
+struct MgmtBinding {
+    #[serde(default)]
+    source: String,
+    #[serde(default)]
+    routing_key: String,
+}
+
+#[derive(Deserialize)]
 struct MgmtNode {
     name: String,
     #[serde(default)]
@@ -930,7 +938,46 @@ impl Tailer for RabbitMqConnector {
     ) -> connector_sdk::Result<TailHandle> {
         let compiled = CompiledTailFilter::compile(options.filter)?;
         let ch = self.channel().await?;
-        let exchange = strip_prefix(source.as_str()).to_string();
+        let raw_id = source.as_str();
+        let target_name = strip_prefix(raw_id).to_string();
+
+        // Collect (exchange, routing_key) pairs to tap into a temporary exclusive queue
+        // so Live Tail receives a non-destructive copy even while consumers are consuming.
+        let bindings_to_tap: Vec<(String, String)> = if raw_id.starts_with("queue:") {
+            if self.management_url.is_none() {
+                return Err(ConnectorError::new(
+                    ConnectorErrorKind::Unsupported,
+                    "Management HTTP API URL is required to tail a RabbitMQ queue by its exchange bindings (or tail an exchange directly).",
+                ));
+            }
+            let enc_vhost = urlencoding::encode(&self.vhost);
+            let enc_queue = urlencoding::encode(&target_name);
+            let q_bindings: Vec<MgmtBinding> = self
+                .mgmt_get(&format!("/api/queues/{enc_vhost}/{enc_queue}/bindings"))
+                .await?;
+            let named: Vec<(String, String)> = q_bindings
+                .into_iter()
+                .filter(|b| !b.source.is_empty())
+                .map(|b| (b.source, b.routing_key))
+                .collect();
+            if named.is_empty() {
+                return Err(ConnectorError::new(
+                    ConnectorErrorKind::Unsupported,
+                    format!(
+                        "Queue '{target_name}' only uses the default exchange (''), which AMQP does not allow tapping. Bind '{target_name}' to a named exchange or tail the exchange directly."
+                    ),
+                ));
+            }
+            named
+        } else {
+            if target_name.is_empty() {
+                return Err(ConnectorError::new(
+                    ConnectorErrorKind::InvalidRequest,
+                    "Cannot tail the RabbitMQ default exchange (''). Select a named exchange or a bound queue.",
+                ));
+            }
+            vec![(target_name, "#".to_string())]
+        };
 
         let q = ch
             .queue_declare(
@@ -947,15 +994,17 @@ impl Tailer for RabbitMqConnector {
             .map_err(|e| ConnectorError::new(ConnectorErrorKind::Broker, e.to_string()))?;
         let temp_name = q.name().as_str().to_string();
 
-        ch.queue_bind(
-            &temp_name,
-            &exchange,
-            "#",
-            QueueBindOptions::default(),
-            FieldTable::default(),
-        )
-        .await
-        .map_err(|e| ConnectorError::new(ConnectorErrorKind::Broker, e.to_string()))?;
+        for (exchange, routing_key) in &bindings_to_tap {
+            ch.queue_bind(
+                &temp_name,
+                exchange,
+                routing_key,
+                QueueBindOptions::default(),
+                FieldTable::default(),
+            )
+            .await
+            .map_err(|e| ConnectorError::new(ConnectorErrorKind::Broker, e.to_string()))?;
+        }
 
         let mut consumer = ch
             .basic_consume(
