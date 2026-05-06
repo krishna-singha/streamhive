@@ -323,7 +323,72 @@ struct MgmtNode {
     #[serde(default)]
     mem_used: u64,
     #[serde(default)]
+    mem_limit: u64,
+    #[serde(default)]
+    mem_alarm: bool,
+    #[serde(default)]
+    disk_free: u64,
+    #[serde(default)]
+    disk_free_alarm: bool,
+    #[serde(default)]
+    fd_used: u64,
+    #[serde(default)]
+    fd_total: u64,
+    #[serde(default)]
+    sockets_used: u64,
+    #[serde(default)]
+    sockets_total: u64,
+    #[serde(default)]
     uptime: u64,
+}
+
+#[derive(Deserialize, Default)]
+struct MgmtRateDetails {
+    #[serde(default)]
+    rate: f64,
+}
+
+#[derive(Deserialize, Default)]
+struct MgmtMessageStats {
+    #[serde(default)]
+    publish_details: MgmtRateDetails,
+    #[serde(default)]
+    deliver_get_details: MgmtRateDetails,
+    #[serde(default)]
+    ack_details: MgmtRateDetails,
+}
+
+#[derive(Deserialize, Default)]
+struct MgmtObjectTotals {
+    #[serde(default)]
+    connections: u64,
+    #[serde(default)]
+    channels: u64,
+    #[serde(default)]
+    exchanges: u64,
+}
+
+#[derive(Deserialize)]
+struct MgmtOverview {
+    #[serde(default)]
+    rabbitmq_version: String,
+    #[serde(default)]
+    object_totals: MgmtObjectTotals,
+    #[serde(default)]
+    message_stats: MgmtMessageStats,
+}
+
+#[derive(Deserialize)]
+struct MgmtConnection {
+    name: String,
+    #[serde(default)]
+    user: String,
+    #[serde(default)]
+    protocol: String,
+    #[serde(default)]
+    channels: u64,
+    #[serde(default)]
+    state: String,
 }
 
 #[async_trait]
@@ -391,6 +456,46 @@ impl Connector for RabbitMqConnector {
         let mut attention = Vec::new();
 
         if self.management_url.is_some() {
+            if let Ok(ov) = self.mgmt_get::<MgmtOverview>("/api/overview").await {
+                if !ov.rabbitmq_version.is_empty() {
+                    stats.push(OverviewStat {
+                        label: "RabbitMQ Version".into(),
+                        value: ov.rabbitmq_version,
+                        tone: Some("info".into()),
+                    });
+                }
+                stats.push(OverviewStat {
+                    label: "Connections".into(),
+                    value: ov.object_totals.connections.to_string(),
+                    tone: None,
+                });
+                stats.push(OverviewStat {
+                    label: "Channels".into(),
+                    value: ov.object_totals.channels.to_string(),
+                    tone: None,
+                });
+                stats.push(OverviewStat {
+                    label: "Exchanges".into(),
+                    value: ov.object_totals.exchanges.to_string(),
+                    tone: None,
+                });
+                stats.push(OverviewStat {
+                    label: "Publish Rate".into(),
+                    value: format!("{:.1}/s", ov.message_stats.publish_details.rate),
+                    tone: None,
+                });
+                stats.push(OverviewStat {
+                    label: "Deliver Rate".into(),
+                    value: format!("{:.1}/s", ov.message_stats.deliver_get_details.rate),
+                    tone: None,
+                });
+                stats.push(OverviewStat {
+                    label: "Ack Rate".into(),
+                    value: format!("{:.1}/s", ov.message_stats.ack_details.rate),
+                    tone: None,
+                });
+            }
+
             let enc_vhost = urlencoding::encode(&self.vhost);
             if let Ok(queues) = self
                 .mgmt_get::<Vec<MgmtQueue>>(&format!("/api/queues/{enc_vhost}"))
@@ -470,33 +575,99 @@ impl Connector for RabbitMqConnector {
             }
             if let Ok(nodes) = self.mgmt_get::<Vec<MgmtNode>>("/api/nodes").await {
                 let running = nodes.iter().filter(|n| n.running).count();
+                let any_alarm = nodes.iter().any(|n| n.mem_alarm || n.disk_free_alarm);
                 stats.push(OverviewStat {
                     label: "Cluster Nodes".into(),
                     value: format!("{running} of {}", nodes.len()),
-                    tone: Some(if running == nodes.len() { "ok" } else { "warn" }.into()),
+                    tone: Some(if running == nodes.len() && !any_alarm { "ok" } else { "warn" }.into()),
                 });
+                let mut node_rows = Vec::new();
+                let mut node_hl = Vec::new();
+                for n in nodes {
+                    if n.mem_alarm {
+                        attention.push(AttentionItem {
+                            resource_id: None,
+                            title: format!("Node '{}'", n.name),
+                            detail: "Memory alarm triggered — publishers may be blocked".into(),
+                            severity: "error".into(),
+                            target_tab: None,
+                        });
+                    }
+                    if n.disk_free_alarm {
+                        attention.push(AttentionItem {
+                            resource_id: None,
+                            title: format!("Node '{}'", n.name),
+                            detail: "Disk free alarm triggered — publishers may be blocked".into(),
+                            severity: "error".into(),
+                            target_tab: None,
+                        });
+                    }
+                    let mem_mib = n.mem_used as f64 / (1024.0 * 1024.0);
+                    let limit_mib = n.mem_limit as f64 / (1024.0 * 1024.0);
+                    let disk_gib = n.disk_free as f64 / (1024.0 * 1024.0 * 1024.0);
+                    node_hl.push(if !n.running || n.mem_alarm || n.disk_free_alarm {
+                        Some("warn".into())
+                    } else {
+                        None
+                    });
+                    node_rows.push(vec![
+                        n.name,
+                        if n.running { "yes" } else { "no" }.into(),
+                        if n.mem_limit > 0 {
+                            format!("{mem_mib:.0} / {limit_mib:.0} MiB")
+                        } else {
+                            format!("{mem_mib:.1} MiB")
+                        },
+                        format!("{disk_gib:.2} GiB"),
+                        format!("{}/{}", n.fd_used, n.fd_total),
+                        format!("{}/{}", n.sockets_used, n.sockets_total),
+                        (n.uptime / 1000).to_string(),
+                    ]);
+                }
                 tables.push(OverviewTable {
                     title: "RabbitMQ Nodes".into(),
                     columns: vec![
                         "Node".into(),
                         "Running".into(),
-                        "Memory (MiB)".into(),
+                        "Memory".into(),
+                        "Disk Free".into(),
+                        "FDs".into(),
+                        "Sockets".into(),
                         "Uptime (s)".into(),
                     ],
-                    rows: nodes
-                        .into_iter()
-                        .map(|n| {
-                            vec![
-                                n.name,
-                                if n.running { "yes" } else { "no" }.into(),
-                                format!("{:.1}", n.mem_used as f64 / (1024.0 * 1024.0)),
-                                (n.uptime / 1000).to_string(),
-                            ]
-                        })
-                        .collect(),
+                    rows: node_rows,
                     row_resource_ids: vec![],
-                    row_highlights: vec![],
+                    row_highlights: node_hl,
                 });
+            }
+            if let Ok(conns) = self.mgmt_get::<Vec<MgmtConnection>>("/api/connections").await {
+                if !conns.is_empty() {
+                    tables.push(OverviewTable {
+                        title: "Client Connections".into(),
+                        columns: vec![
+                            "Client".into(),
+                            "User".into(),
+                            "Protocol".into(),
+                            "Channels".into(),
+                            "State".into(),
+                        ],
+                        rows: conns
+                            .into_iter()
+                            .take(50)
+                            .map(|c| {
+                                vec![
+                                    c.name,
+                                    c.user,
+                                    c.protocol,
+                                    c.channels.to_string(),
+                                    c.state,
+                                ]
+                            })
+                            .collect(),
+                        row_resource_ids: vec![],
+                        row_highlights: vec![],
+                    });
+                }
             }
         }
 
