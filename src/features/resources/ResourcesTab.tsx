@@ -11,12 +11,45 @@ import {
 import { api } from "../../api/client";
 import { ConfirmDialog } from "../../components/ConfirmDialog";
 import { extractErrorMessage, useAppStore } from "../../stores/useAppStore";
-import type { ConnectedSessionInfo, Resource, ResourceDetails } from "../../types/streamhive";
+import type { ConnectedSessionInfo, Resource, ResourceDetails, ResourceKind } from "../../types/streamhive";
+
+const KIND_LABELS: Record<string, string> = {
+  queue: "Queues",
+  stream: "Streams",
+  exchange: "Exchanges",
+  topic: "Topics",
+  subject: "Subjects",
+  subscription: "Subscriptions",
+  job_queue: "Job Queues",
+};
+
+function formatResourceMetadata(r: Resource): string {
+  const m = r.metadata ?? {};
+  if (m.partitions != null) {
+    return `partitions: ${m.partitions}`;
+  }
+  if (r.kind === "queue" || r.kind === "stream") {
+    const parts: string[] = [];
+    if (m.queue_type) parts.push(String(m.queue_type));
+    if (m.messages != null) parts.push(`${m.messages} msgs`);
+    if (m.consumers != null) parts.push(`${m.consumers} consumers`);
+    if (m.durable != null) parts.push(m.durable ? "durable" : "transient");
+    if (parts.length > 0) return parts.join(" · ");
+  }
+  if (r.kind === "exchange") {
+    const parts: string[] = [];
+    if (m.type) parts.push(String(m.type));
+    if (m.durable != null) parts.push(m.durable ? "durable" : "transient");
+    if (parts.length > 0) return parts.join(" · ");
+  }
+  return Object.keys(m).length > 0 ? JSON.stringify(m) : "—";
+}
 
 export function ResourcesTab({ session }: { session: ConnectedSessionInfo }) {
   const { resourcesByConn, loadResources, selectResource, setActiveTab, setError, setStatus } =
     useAppStore();
   const [filter, setFilter] = useState("");
+  const [kindFilter, setKindFilter] = useState<"all" | ResourceKind>("all");
   const [showInternal, setShowInternal] = useState(true);
   const [details, setDetails] = useState<ResourceDetails | null>(null);
   const [loadingDetails, setLoadingDetails] = useState(false);
@@ -46,7 +79,17 @@ export function ResourcesTab({ session }: { session: ConnectedSessionInfo }) {
     );
   };
 
-  const filtered = useMemo(() => {
+  const availableKinds = useMemo(() => {
+    const order = ["queue", "stream", "exchange", "topic", "subject", "subscription", "job_queue"];
+    const present = Array.from(new Set(resources.map((r) => r.kind)));
+    return present.sort((a, b) => {
+      const ia = order.indexOf(a);
+      const ib = order.indexOf(b);
+      return (ia === -1 ? 99 : ia) - (ib === -1 ? 99 : ib);
+    });
+  }, [resources]);
+
+  const baseFiltered = useMemo(() => {
     const q = filter.trim().toLowerCase();
     return resources.filter((r) => {
       if (!showInternal && isInternal(r)) return false;
@@ -54,6 +97,11 @@ export function ResourcesTab({ session }: { session: ConnectedSessionInfo }) {
       return true;
     });
   }, [resources, filter, showInternal]);
+
+  const filtered = useMemo(() => {
+    if (kindFilter === "all") return baseFiltered;
+    return baseFiltered.filter((r) => r.kind === kindFilter);
+  }, [baseFiltered, kindFilter]);
 
   const handleDescribe = async (id: string) => {
     setLoadingDetails(true);
@@ -452,19 +500,228 @@ export function ResourcesTab({ session }: { session: ConnectedSessionInfo }) {
     );
   }
 
+  const renderResourceTable = (rows: Resource[], sectionTitle?: string) => (
+    <div key={sectionTitle ?? "all"} className="card" style={{ padding: 0, overflow: "visible", marginBottom: sectionTitle ? 14 : 0 }}>
+      {sectionTitle && (
+        <div
+          style={{
+            padding: "8px 12px",
+            borderBottom: "1px solid var(--border)",
+            fontSize: 12,
+            fontWeight: 600,
+            color: "var(--text)",
+            display: "flex",
+            justifyContent: "space-between",
+            alignItems: "center",
+          }}
+        >
+          <span>{sectionTitle}</span>
+          <span className="badge" style={{ fontSize: 10 }}>
+            {rows.length}
+          </span>
+        </div>
+      )}
+      <table style={{ width: "100%", borderCollapse: "collapse", fontSize: 12 }}>
+        <thead>
+          <tr style={{ borderBottom: "1px solid var(--border)", color: "var(--text-muted)", background: "var(--bg-elevated)" }}>
+            <th style={{ textAlign: "left", padding: "8px 12px" }}>Name</th>
+            <th style={{ textAlign: "left", padding: "8px 12px" }}>Kind</th>
+            <th style={{ textAlign: "left", padding: "8px 12px" }}>Metadata</th>
+            <th style={{ textAlign: "right", padding: "8px 12px", width: 56 }}></th>
+          </tr>
+        </thead>
+        <tbody>
+          {rows.map((r) => {
+            const internal = isInternal(r);
+            const isExchange = r.kind === "exchange";
+            return (
+              <tr
+                key={r.id}
+                onClick={() => handleDescribe(r.id)}
+                style={{
+                  borderBottom: "1px solid var(--border)",
+                  cursor: "pointer",
+                }}
+              >
+                <td className="mono" style={{ padding: "7px 12px", fontWeight: 500 }}>
+                  <span style={{ display: "inline-flex", alignItems: "center", gap: 6 }}>
+                    {r.name}
+                    {internal && (
+                      <span className="badge badge-amber" style={{ fontSize: 10 }}>
+                        internal
+                      </span>
+                    )}
+                    {isDlq(r) && (
+                      <span className="badge badge-red" style={{ fontSize: 10 }}>
+                        dlq
+                      </span>
+                    )}
+                  </span>
+                </td>
+                <td style={{ padding: "7px 12px" }}>
+                  <span className="badge">{r.kind}</span>
+                </td>
+                <td className="mono" style={{ padding: "7px 12px", color: "var(--text-muted)" }}>
+                  {formatResourceMetadata(r)}
+                </td>
+                <td
+                  style={{ padding: "4px 10px", textAlign: "right", position: "relative" }}
+                  onClick={(e) => e.stopPropagation()}
+                >
+                  {!internal && (
+                    <>
+                      <button
+                        className="btn-icon"
+                        title="Actions"
+                        onClick={() =>
+                          setOpenMenuId((cur) => (cur === r.id ? null : r.id))
+                        }
+                      >
+                        <MoreVertical size={15} />
+                      </button>
+                      {openMenuId === r.id && (
+                        <div
+                          style={{
+                            position: "absolute",
+                            right: 10,
+                            top: 28,
+                            zIndex: 30,
+                            minWidth: 175,
+                            background: "var(--bg-elevated)",
+                            border: "1px solid var(--border-strong)",
+                            borderRadius: 6,
+                            padding: 4,
+                            boxShadow: "0 10px 25px rgba(0,0,0,0.45)",
+                            display: "flex",
+                            flexDirection: "column",
+                            gap: 2,
+                            textAlign: "left",
+                          }}
+                        >
+                          {session.capabilities.browse && !isExchange && (
+                            <button
+                              className="tree-row"
+                              style={{ border: "none", background: "transparent", width: "100%" }}
+                              onClick={() => {
+                                setOpenMenuId(null);
+                                selectResource(r.id);
+                                setActiveTab("messages");
+                              }}
+                            >
+                              <span className="tree-row-left">
+                                <Database size={12} /> Browse Messages
+                              </span>
+                            </button>
+                          )}
+                          {session.capabilities.tail && (
+                            <button
+                              className="tree-row"
+                              style={{ border: "none", background: "transparent", width: "100%" }}
+                              onClick={() => {
+                                setOpenMenuId(null);
+                                selectResource(r.id);
+                                setActiveTab("tail");
+                              }}
+                            >
+                              <span className="tree-row-left">
+                                <Radio size={12} /> Live Tail
+                              </span>
+                            </button>
+                          )}
+                          {session.capabilities.resource_purge && !isExchange && !session.read_only && (
+                            <button
+                              className="tree-row"
+                              style={{ border: "none", background: "transparent", width: "100%", color: "#fcd34d" }}
+                              onClick={() => {
+                                setOpenMenuId(null);
+                                setConfirmAction({ type: "purge", resource: r });
+                              }}
+                            >
+                              <span className="tree-row-left">
+                                <Trash2 size={12} /> Clear Messages
+                              </span>
+                            </button>
+                          )}
+                          {session.capabilities.resource_delete &&
+                            session.capabilities.resource_create &&
+                            !session.read_only && (
+                              <button
+                                className="tree-row"
+                                style={{ border: "none", background: "transparent", width: "100%", color: "#fcd34d" }}
+                                onClick={() => {
+                                  setOpenMenuId(null);
+                                  setConfirmAction({ type: "recreate", resource: r });
+                                }}
+                              >
+                                <span className="tree-row-left">
+                                  <RotateCcw size={12} /> Recreate
+                                </span>
+                              </button>
+                            )}
+                          {session.capabilities.resource_delete && !session.read_only && (
+                            <button
+                              className="tree-row"
+                              style={{ border: "none", background: "transparent", width: "100%", color: "#fca5a5" }}
+                              onClick={() => {
+                                setOpenMenuId(null);
+                                setConfirmAction({ type: "delete", resource: r });
+                              }}
+                            >
+                              <span className="tree-row-left">
+                                <Trash2 size={12} /> Delete
+                              </span>
+                            </button>
+                          )}
+                        </div>
+                      )}
+                    </>
+                  )}
+                </td>
+              </tr>
+            );
+          })}
+        </tbody>
+      </table>
+    </div>
+  );
+
   return (
     <div
       style={{ display: "flex", flexDirection: "column", flex: 1, minHeight: 0 }}
       onClick={() => openMenuId && setOpenMenuId(null)}
     >
-      <div className="toolbar">
+      <div className="toolbar" style={{ flexWrap: "wrap", gap: 8 }}>
         <input
           className="input"
-          style={{ width: 240 }}
+          style={{ width: 220 }}
           placeholder="Filter resources..."
           value={filter}
           onChange={(e) => setFilter(e.target.value)}
         />
+        {availableKinds.length > 1 && (
+          <div className="seg-control" style={{ width: "auto" }}>
+            <button
+              type="button"
+              className={`seg-btn ${kindFilter === "all" ? "active" : ""}`}
+              onClick={() => setKindFilter("all")}
+            >
+              All ({baseFiltered.length})
+            </button>
+            {availableKinds.map((k) => {
+              const count = baseFiltered.filter((r) => r.kind === k).length;
+              return (
+                <button
+                  key={k}
+                  type="button"
+                  className={`seg-btn ${kindFilter === k ? "active" : ""}`}
+                  onClick={() => setKindFilter(k)}
+                >
+                  {KIND_LABELS[k] ?? k} ({count})
+                </button>
+              );
+            })}
+          </div>
+        )}
         <label style={{ display: "flex", alignItems: "center", gap: 5, fontSize: 12 }}>
           <input
             type="checkbox"
@@ -482,172 +739,17 @@ export function ResourcesTab({ session }: { session: ConnectedSessionInfo }) {
       </div>
 
       <div className="tab-scroll">
-        <div className="card" style={{ padding: 0, overflow: "visible" }}>
-          <table style={{ width: "100%", borderCollapse: "collapse", fontSize: 12 }}>
-            <thead>
-              <tr style={{ borderBottom: "1px solid var(--border)", color: "var(--text-muted)", background: "var(--bg-elevated)" }}>
-                <th style={{ textAlign: "left", padding: "8px 12px" }}>Name</th>
-                <th style={{ textAlign: "left", padding: "8px 12px" }}>Kind</th>
-                <th style={{ textAlign: "left", padding: "8px 12px" }}>Metadata</th>
-                <th style={{ textAlign: "right", padding: "8px 12px", width: 56 }}></th>
-              </tr>
-            </thead>
-            <tbody>
-              {filtered.map((r) => {
-                const internal = isInternal(r);
-                return (
-                  <tr
-                    key={r.id}
-                    onClick={() => handleDescribe(r.id)}
-                    style={{
-                      borderBottom: "1px solid var(--border)",
-                      cursor: "pointer",
-                    }}
-                  >
-                    <td className="mono" style={{ padding: "7px 12px", fontWeight: 500 }}>
-                      <span style={{ display: "inline-flex", alignItems: "center", gap: 6 }}>
-                        {r.name}
-                        {internal && (
-                          <span className="badge badge-amber" style={{ fontSize: 10 }}>
-                            internal
-                          </span>
-                        )}
-                        {isDlq(r) && (
-                          <span className="badge badge-red" style={{ fontSize: 10 }}>
-                            dlq
-                          </span>
-                        )}
-                      </span>
-                    </td>
-                    <td style={{ padding: "7px 12px" }}>
-                      <span className="badge">{r.kind}</span>
-                    </td>
-                    <td className="mono" style={{ padding: "7px 12px", color: "var(--text-muted)" }}>
-                      {r.metadata?.partitions != null
-                        ? `partitions: ${r.metadata.partitions}`
-                        : Object.keys(r.metadata).length > 0
-                          ? JSON.stringify(r.metadata)
-                          : "—"}
-                    </td>
-                    <td
-                      style={{ padding: "4px 10px", textAlign: "right", position: "relative" }}
-                      onClick={(e) => e.stopPropagation()}
-                    >
-                      {!internal && (
-                        <>
-                          <button
-                            className="btn-icon"
-                            title="Actions"
-                            onClick={() =>
-                              setOpenMenuId((cur) => (cur === r.id ? null : r.id))
-                            }
-                          >
-                            <MoreVertical size={15} />
-                          </button>
-                          {openMenuId === r.id && (
-                            <div
-                              style={{
-                                position: "absolute",
-                                right: 10,
-                                top: 28,
-                                zIndex: 30,
-                                minWidth: 175,
-                                background: "var(--bg-elevated)",
-                                border: "1px solid var(--border-strong)",
-                                borderRadius: 6,
-                                padding: 4,
-                                boxShadow: "0 10px 25px rgba(0,0,0,0.45)",
-                                display: "flex",
-                                flexDirection: "column",
-                                gap: 2,
-                                textAlign: "left",
-                              }}
-                            >
-                              {session.capabilities.browse && (
-                                <button
-                                  className="tree-row"
-                                  style={{ border: "none", background: "transparent", width: "100%" }}
-                                  onClick={() => {
-                                    setOpenMenuId(null);
-                                    selectResource(r.id);
-                                    setActiveTab("messages");
-                                  }}
-                                >
-                                  <span className="tree-row-left">
-                                    <Database size={12} /> Browse Messages
-                                  </span>
-                                </button>
-                              )}
-                              {session.capabilities.tail && (
-                                <button
-                                  className="tree-row"
-                                  style={{ border: "none", background: "transparent", width: "100%" }}
-                                  onClick={() => {
-                                    setOpenMenuId(null);
-                                    selectResource(r.id);
-                                    setActiveTab("tail");
-                                  }}
-                                >
-                                  <span className="tree-row-left">
-                                    <Radio size={12} /> Live Tail
-                                  </span>
-                                </button>
-                              )}
-                              {session.capabilities.resource_purge && !session.read_only && (
-                                <button
-                                  className="tree-row"
-                                  style={{ border: "none", background: "transparent", width: "100%", color: "#fcd34d" }}
-                                  onClick={() => {
-                                    setOpenMenuId(null);
-                                    setConfirmAction({ type: "purge", resource: r });
-                                  }}
-                                >
-                                  <span className="tree-row-left">
-                                    <Trash2 size={12} /> Clear Messages
-                                  </span>
-                                </button>
-                              )}
-                              {session.capabilities.resource_delete &&
-                                session.capabilities.resource_create &&
-                                !session.read_only && (
-                                  <button
-                                    className="tree-row"
-                                    style={{ border: "none", background: "transparent", width: "100%", color: "#fcd34d" }}
-                                    onClick={() => {
-                                      setOpenMenuId(null);
-                                      setConfirmAction({ type: "recreate", resource: r });
-                                    }}
-                                  >
-                                    <span className="tree-row-left">
-                                      <RotateCcw size={12} /> Recreate
-                                    </span>
-                                  </button>
-                                )}
-                              {session.capabilities.resource_delete && !session.read_only && (
-                                <button
-                                  className="tree-row"
-                                  style={{ border: "none", background: "transparent", width: "100%", color: "#fca5a5" }}
-                                  onClick={() => {
-                                    setOpenMenuId(null);
-                                    setConfirmAction({ type: "delete", resource: r });
-                                  }}
-                                >
-                                  <span className="tree-row-left">
-                                    <Trash2 size={12} /> Delete
-                                  </span>
-                                </button>
-                              )}
-                            </div>
-                          )}
-                        </>
-                      )}
-                    </td>
-                  </tr>
-                );
-              })}
-            </tbody>
-          </table>
-        </div>
+        {kindFilter === "all" && availableKinds.length > 1 ? (
+          availableKinds
+            .map((k) => ({
+              kind: k,
+              rows: filtered.filter((r) => r.kind === k),
+            }))
+            .filter((g) => g.rows.length > 0)
+            .map((g) => renderResourceTable(g.rows, KIND_LABELS[g.kind] ?? g.kind))
+        ) : (
+          renderResourceTable(filtered)
+        )}
       </div>
 
       {confirmAction && (

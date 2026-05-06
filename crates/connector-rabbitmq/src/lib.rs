@@ -732,17 +732,26 @@ impl ResourceDiscovery for RabbitMqConnector {
 
         let mut all: Vec<Resource> = queues
             .into_iter()
-            .map(|q| Resource {
-                id: ResourceId::new(format!("queue:{}", q.name)),
-                kind: ResourceKind::Queue,
-                name: q.name,
-                parent: None,
-                metadata: BTreeMap::from([
-                    ("messages".into(), serde_json::json!(q.messages)),
-                    ("consumers".into(), serde_json::json!(q.consumers)),
-                    ("durable".into(), serde_json::json!(q.durable)),
-                    ("arguments".into(), serde_json::json!(q.arguments)),
-                ]),
+            .map(|q| {
+                let q_type = q.queue_type.unwrap_or_else(|| "classic".into());
+                let kind = if q_type == "stream" {
+                    ResourceKind::Stream
+                } else {
+                    ResourceKind::Queue
+                };
+                Resource {
+                    id: ResourceId::new(format!("queue:{}", q.name)),
+                    kind,
+                    name: q.name,
+                    parent: None,
+                    metadata: BTreeMap::from([
+                        ("queue_type".into(), serde_json::json!(q_type)),
+                        ("messages".into(), serde_json::json!(q.messages)),
+                        ("consumers".into(), serde_json::json!(q.consumers)),
+                        ("durable".into(), serde_json::json!(q.durable)),
+                        ("arguments".into(), serde_json::json!(q.arguments)),
+                    ]),
+                }
             })
             .collect();
 
@@ -750,6 +759,7 @@ impl ResourceDiscovery for RabbitMqConnector {
             if ex.name.is_empty() {
                 continue;
             }
+            let is_builtin = ex.name.starts_with("amq.");
             all.push(Resource {
                 id: ResourceId::new(format!("exchange:{}", ex.name)),
                 kind: ResourceKind::Exchange,
@@ -758,6 +768,7 @@ impl ResourceDiscovery for RabbitMqConnector {
                 metadata: BTreeMap::from([
                     ("type".into(), serde_json::json!(ex.kind)),
                     ("durable".into(), serde_json::json!(ex.durable)),
+                    ("internal".into(), serde_json::json!(is_builtin)),
                 ]),
             });
         }
