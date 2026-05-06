@@ -756,14 +756,16 @@ impl ResourceDiscovery for RabbitMqConnector {
             .collect();
 
         for ex in exchanges {
-            if ex.name.is_empty() {
-                continue;
-            }
-            let is_builtin = ex.name.starts_with("amq.");
+            let is_default = ex.name.is_empty();
+            let is_builtin = is_default || ex.name.starts_with("amq.");
             all.push(Resource {
                 id: ResourceId::new(format!("exchange:{}", ex.name)),
                 kind: ResourceKind::Exchange,
-                name: ex.name,
+                name: if is_default {
+                    "(AMQP default)".into()
+                } else {
+                    ex.name
+                },
                 parent: None,
                 metadata: BTreeMap::from([
                     ("type".into(), serde_json::json!(ex.kind)),
@@ -785,7 +787,11 @@ impl ResourceDiscovery for RabbitMqConnector {
     }
 
     async fn describe(&self, id: &ResourceId) -> connector_sdk::Result<ResourceDetails> {
-        let name = strip_prefix(id.as_str());
+        let name = if id.as_str() == "exchange:" {
+            "(AMQP default)"
+        } else {
+            strip_prefix(id.as_str())
+        };
         Ok(ResourceDetails {
             resource: Resource {
                 id: id.clone(),
