@@ -205,7 +205,7 @@ export function ResourcesTab({ session }: { session: ConnectedSessionInfo }) {
               <button className="btn" onClick={() => handleDescribe(details.resource.id)}>
                 <RefreshCw size={12} /> Refresh
               </button>
-              {session.capabilities.browse && (
+              {session.capabilities.browse && details.resource.kind !== "exchange" && (
                 <button
                   className="btn btn-primary"
                   onClick={() => {
@@ -248,9 +248,13 @@ export function ResourcesTab({ session }: { session: ConnectedSessionInfo }) {
                 const totalRep = details.attributes?.total_replicas;
                 const topicType = details.attributes?.type;
 
+                const isBindings = details.children.some((c) => c.kind === "binding");
                 const statCards: { label: string; value: string; color?: string }[] = [];
-                if (details.children.length > 0) {
+                if (details.children.length > 0 && !isBindings) {
                   statCards.push({ label: "Partitions", value: String(details.children.length) });
+                }
+                if (isBindings) {
+                  statCards.push({ label: "Bindings", value: String(details.children.length) });
                 }
                 if (rf != null) {
                   statCards.push({ label: "Replication Factor", value: String(rf) });
@@ -276,7 +280,46 @@ export function ResourcesTab({ session }: { session: ConnectedSessionInfo }) {
                     color: "#93c5fd",
                   });
                 }
-                if (details.children.length > 0) {
+                if (details.attributes?.messages_ready != null) {
+                  const ready = Number(details.attributes.messages_ready);
+                  statCards.push({
+                    label: "Ready",
+                    value: String(ready),
+                    color: ready > 0 ? "#fcd34d" : "#86efac",
+                  });
+                }
+                if (details.attributes?.messages_unacknowledged != null) {
+                  statCards.push({
+                    label: "Unacked",
+                    value: String(details.attributes.messages_unacknowledged),
+                  });
+                }
+                if (details.attributes?.messages != null) {
+                  statCards.push({
+                    label: "Total Messages",
+                    value: String(details.attributes.messages),
+                  });
+                }
+                if (details.attributes?.consumers != null) {
+                  statCards.push({
+                    label: "Consumers",
+                    value: String(details.attributes.consumers),
+                  });
+                }
+                if (details.attributes?.durable != null) {
+                  statCards.push({
+                    label: "Durable",
+                    value: details.attributes.durable ? "yes" : "no",
+                  });
+                }
+                if (details.attributes?.state != null) {
+                  statCards.push({
+                    label: "State",
+                    value: String(details.attributes.state),
+                    color: details.attributes.state === "running" ? "#86efac" : "#fcd34d",
+                  });
+                }
+                if (details.children.length > 0 && !isBindings) {
                   statCards.push({ label: "Offset Range Total", value: String(totalApproxMsgs) });
                 }
                 if (cleanupPolicy) {
@@ -328,6 +371,12 @@ export function ResourcesTab({ session }: { session: ConnectedSessionInfo }) {
                   "in_sync_replicas",
                   "total_replicas",
                   "type",
+                  "messages_ready",
+                  "messages_unacknowledged",
+                  "messages",
+                  "consumers",
+                  "durable",
+                  "state",
                 ]);
                 const extraAttrs = Object.fromEntries(
                   Object.entries(details.attributes).filter(([k]) => !cardKeys.has(k))
@@ -343,7 +392,52 @@ export function ResourcesTab({ session }: { session: ConnectedSessionInfo }) {
                 );
               })()}
 
-              {details.children.length > 0 && (
+              {details.children.length > 0 && details.children.some((c) => c.kind === "binding") && (
+                <div className="card" style={{ padding: 0, overflow: "visible" }}>
+                  <div
+                    style={{
+                      padding: "8px 12px",
+                      fontWeight: 600,
+                      borderBottom: "1px solid var(--border)",
+                      background: "var(--bg-elevated)",
+                    }}
+                  >
+                    Bindings ({details.children.length})
+                  </div>
+                  <div style={{ overflowX: "auto" }}>
+                    <table style={{ width: "100%", borderCollapse: "collapse", fontSize: 12 }}>
+                      <thead>
+                        <tr style={{ borderBottom: "1px solid var(--border)", color: "var(--text-muted)" }}>
+                          <th style={{ textAlign: "left", padding: "6px 12px" }}>Source</th>
+                          <th style={{ textAlign: "left", padding: "6px 12px" }}>Destination</th>
+                          <th style={{ textAlign: "left", padding: "6px 12px" }}>Routing Key</th>
+                          <th style={{ textAlign: "left", padding: "6px 12px" }}>Type</th>
+                        </tr>
+                      </thead>
+                      <tbody>
+                        {details.children.map((ch) => (
+                          <tr key={ch.id} style={{ borderBottom: "1px solid var(--border)" }}>
+                            <td className="mono" style={{ padding: "6px 12px" }}>
+                              {String(ch.metadata?.source ?? "—")}
+                            </td>
+                            <td className="mono" style={{ padding: "6px 12px" }}>
+                              {String(ch.metadata?.destination ?? ch.name)}
+                            </td>
+                            <td className="mono" style={{ padding: "6px 12px", color: "var(--text-muted)" }}>
+                              {String(ch.metadata?.routing_key ?? "") || "(empty)"}
+                            </td>
+                            <td style={{ padding: "6px 12px" }}>
+                              <span className="badge">{String(ch.metadata?.destination_type ?? "queue")}</span>
+                            </td>
+                          </tr>
+                        ))}
+                      </tbody>
+                    </table>
+                  </div>
+                </div>
+              )}
+
+              {details.children.length > 0 && !details.children.some((c) => c.kind === "binding") && (
                 <div className="card" style={{ padding: 0, overflow: "visible" }}>
                   <div
                     style={{
@@ -466,6 +560,53 @@ export function ResourcesTab({ session }: { session: ConnectedSessionInfo }) {
                             </tr>
                           );
                         })}
+                      </tbody>
+                    </table>
+                  </div>
+                </div>
+              )}
+
+              {(details.configs?.length ?? 0) > 0 && (
+                <div className="card" style={{ padding: 0, overflow: "visible" }}>
+                  <div
+                    style={{
+                      padding: "8px 12px",
+                      fontWeight: 600,
+                      borderBottom: "1px solid var(--border)",
+                      background: "var(--bg-elevated)",
+                    }}
+                  >
+                    Configuration & Arguments ({details.configs?.length ?? 0})
+                  </div>
+                  <div style={{ overflowX: "auto" }}>
+                    <table style={{ width: "100%", borderCollapse: "collapse", fontSize: 12 }}>
+                      <thead>
+                        <tr style={{ borderBottom: "1px solid var(--border)", color: "var(--text-muted)" }}>
+                          <th style={{ textAlign: "left", padding: "6px 12px" }}>Name</th>
+                          <th style={{ textAlign: "left", padding: "6px 12px" }}>Value</th>
+                          <th style={{ textAlign: "left", padding: "6px 12px" }}>Source</th>
+                        </tr>
+                      </thead>
+                      <tbody>
+                        {(details.configs ?? []).map((cfg) => (
+                          <tr key={cfg.name} style={{ borderBottom: "1px solid var(--border)" }}>
+                            <td className="mono" style={{ padding: "6px 12px", fontWeight: 500 }}>
+                              {cfg.name}
+                            </td>
+                            <td className="mono" style={{ padding: "6px 12px", color: "var(--text-muted)" }}>
+                              {cfg.value}
+                            </td>
+                            <td style={{ padding: "6px 12px" }}>
+                              {cfg.source ? (
+                                <span className="badge" style={{ fontSize: 10 }}>
+                                  {cfg.source}
+                                </span>
+                              ) : (
+                                "—"
+                              )}
+                            </td>
+                          </tr>
+                        ))}
                       </tbody>
                     </table>
                   </div>

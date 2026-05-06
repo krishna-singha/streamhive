@@ -787,26 +787,162 @@ impl ResourceDiscovery for RabbitMqConnector {
     }
 
     async fn describe(&self, id: &ResourceId) -> connector_sdk::Result<ResourceDetails> {
-        let name = if id.as_str() == "exchange:" {
-            "(AMQP default)"
-        } else {
-            strip_prefix(id.as_str())
+        use connector_sdk::ConfigEntry;
+        let mk_cfg = |name: String, value: String, source: &str| ConfigEntry {
+            name,
+            value: Some(value),
+            source: source.into(),
+            is_read_only: true,
+            is_sensitive: false,
         };
+        let is_exchange = id.as_str().starts_with("exchange:");
+        let is_default_ex = id.as_str() == "exchange:";
+        let raw_name = strip_prefix(id.as_str());
+        let display_name = if is_default_ex {
+            "(AMQP default)".to_string()
+        } else {
+            raw_name.to_string()
+        };
+
+        let mut attributes = BTreeMap::new();
+        let mut children = Vec::new();
+        let mut configs = Vec::new();
+        let mut kind = if is_exchange {
+            ResourceKind::Exchange
+        } else {
+            ResourceKind::Queue
+        };
+
+        if self.management_url.is_some() {
+            let enc_vhost = urlencoding::encode(&self.vhost);
+            if is_exchange {
+                let api_name = if is_default_ex { "amq.default" } else { raw_name };
+                let enc_ex = urlencoding::encode(api_name);
+                if let Ok(ex) = self
+                    .mgmt_get::<serde_json::Value>(&format!("/api/exchanges/{enc_vhost}/{enc_ex}"))
+                    .await
+                {
+                    if let Some(t) = ex.get("type").and_then(|v| v.as_str()) {
+                        attributes.insert("type".into(), serde_json::json!(t));
+                        configs.push(mk_cfg("type".into(), t.into(), "broker"));
+                    }
+                    for key in ["durable", "auto_delete", "internal"] {
+                        if let Some(b) = ex.get(key).and_then(|v| v.as_bool()) {
+                            attributes.insert(key.into(), serde_json::json!(b));
+                            configs.push(mk_cfg(key.into(), b.to_string(), "broker"));
+                        }
+                    }
+                    if let Some(args) = ex.get("arguments").and_then(|v| v.as_object()) {
+                        for (k, v) in args {
+                            let val = v.as_str().map(String::from).unwrap_or_else(|| v.to_string());
+                            configs.push(mk_cfg(k.clone(), val, "argument"));
+                        }
+                    }
+                }
+                if let Ok(bindings) = self
+                    .mgmt_get::<Vec<serde_json::Value>>(&format!(
+                        "/api/exchanges/{enc_vhost}/{enc_ex}/bindings/source"
+                    ))
+                    .await
+                {
+                    for (idx, b) in bindings.into_iter().enumerate() {
+                        let dest = b.get("destination").and_then(|v| v.as_str()).unwrap_or("").to_string();
+                        if dest.is_empty() {
+                            continue;
+                        }
+                        let dest_type = b.get("destination_type").and_then(|v| v.as_str()).unwrap_or("queue").to_string();
+                        let rk = b.get("routing_key").and_then(|v| v.as_str()).unwrap_or("").to_string();
+                        children.push(Resource {
+                            id: ResourceId::new(format!("binding:{idx}:{dest}")),
+                            kind: ResourceKind::Binding,
+                            name: dest.clone(),
+                            parent: Some(id.clone()),
+                            metadata: BTreeMap::from([
+                                ("source".into(), serde_json::json!(display_name)),
+                                ("destination".into(), serde_json::json!(dest)),
+                                ("destination_type".into(), serde_json::json!(dest_type)),
+                                ("routing_key".into(), serde_json::json!(rk)),
+                            ]),
+                        });
+                    }
+                }
+            } else {
+                let enc_q = urlencoding::encode(raw_name);
+                if let Ok(q) = self
+                    .mgmt_get::<serde_json::Value>(&format!("/api/queues/{enc_vhost}/{enc_q}"))
+                    .await
+                {
+                    let q_type = q
+                        .get("type")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("classic")
+                        .to_string();
+                    if q_type == "stream" {
+                        kind = ResourceKind::Stream;
+                    }
+                    attributes.insert("type".into(), serde_json::json!(q_type));
+                    configs.push(mk_cfg("type".into(), q_type, "broker"));
+                    for key in ["messages_ready", "messages_unacknowledged", "messages", "consumers", "memory"] {
+                        if let Some(n) = q.get(key).and_then(|v| v.as_u64()) {
+                            attributes.insert(key.into(), serde_json::json!(n));
+                        }
+                    }
+                    for key in ["state", "node"] {
+                        if let Some(s) = q.get(key).and_then(|v| v.as_str()) {
+                            attributes.insert(key.into(), serde_json::json!(s));
+                        }
+                    }
+                    for key in ["durable", "auto_delete", "exclusive"] {
+                        if let Some(b) = q.get(key).and_then(|v| v.as_bool()) {
+                            attributes.insert(key.into(), serde_json::json!(b));
+                            configs.push(mk_cfg(key.into(), b.to_string(), "broker"));
+                        }
+                    }
+                    if let Some(args) = q.get("arguments").and_then(|v| v.as_object()) {
+                        for (k, v) in args {
+                            let val = v.as_str().map(String::from).unwrap_or_else(|| v.to_string());
+                            configs.push(mk_cfg(k.clone(), val, "argument"));
+                        }
+                    }
+                }
+                if let Ok(bindings) = self
+                    .mgmt_get::<Vec<serde_json::Value>>(&format!(
+                        "/api/queues/{enc_vhost}/{enc_q}/bindings"
+                    ))
+                    .await
+                {
+                    for (idx, b) in bindings.into_iter().enumerate() {
+                        let src = b.get("source").and_then(|v| v.as_str()).unwrap_or("");
+                        let src_display = if src.is_empty() { "(AMQP default)" } else { src };
+                        let rk = b.get("routing_key").and_then(|v| v.as_str()).unwrap_or("").to_string();
+                        children.push(Resource {
+                            id: ResourceId::new(format!("binding:{idx}:{src_display}")),
+                            kind: ResourceKind::Binding,
+                            name: src_display.to_string(),
+                            parent: Some(id.clone()),
+                            metadata: BTreeMap::from([
+                                ("source".into(), serde_json::json!(src_display)),
+                                ("destination".into(), serde_json::json!(display_name)),
+                                ("destination_type".into(), serde_json::json!("queue")),
+                                ("routing_key".into(), serde_json::json!(rk)),
+                            ]),
+                        });
+                    }
+                }
+            }
+        }
+
         Ok(ResourceDetails {
             resource: Resource {
                 id: id.clone(),
-                kind: if id.as_str().starts_with("exchange:") {
-                    ResourceKind::Exchange
-                } else {
-                    ResourceKind::Queue
-                },
-                name: name.to_string(),
+                kind,
+                name: display_name,
                 parent: None,
                 metadata: BTreeMap::new(),
             },
-            attributes: BTreeMap::new(),
-            children: vec![],
-            configs: vec![],
+            attributes,
+            children,
+            configs,
         })
     }
 }
