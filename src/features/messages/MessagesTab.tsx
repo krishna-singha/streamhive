@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState } from "react";
 import { useVirtualizer } from "@tanstack/react-virtual";
-import { RefreshCw, AlertTriangle } from "lucide-react";
+import { RefreshCw } from "lucide-react";
 import { api } from "../../api/client";
 import { formatPosition, PayloadInspector } from "../../components/PayloadInspector";
 import { extractErrorMessage, useAppStore } from "../../stores/useAppStore";
@@ -95,15 +95,6 @@ export function MessagesTab({ session }: { session: ConnectedSessionInfo }) {
 
   return (
     <div style={{ display: "flex", flexDirection: "column", flex: 1, minHeight: 0 }}>
-      {browseCap?.mode === "receive_affects_delivery" && (
-        <div className="banner banner-warn">
-          <span style={{ display: "flex", alignItems: "center", gap: 6 }}>
-            <AlertTriangle size={14} />
-            Browsing this broker uses receive semantics and can affect delivery state, redelivery count, and ordering.
-          </span>
-        </div>
-      )}
-
       <div className="toolbar">
         <select
           className="select mono"
