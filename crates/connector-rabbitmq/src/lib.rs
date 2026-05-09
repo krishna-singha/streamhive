@@ -405,6 +405,25 @@ struct MgmtConnection {
     state: String,
 }
 
+#[derive(Deserialize)]
+struct MgmtChannel {
+    name: String,
+    #[serde(default)]
+    user: String,
+    #[serde(default)]
+    vhost: String,
+    #[serde(default)]
+    prefetch_count: u64,
+    #[serde(default)]
+    messages_unacknowledged: u64,
+    #[serde(default)]
+    consumer_count: u64,
+    #[serde(default)]
+    confirm: bool,
+    #[serde(default)]
+    state: String,
+}
+
 #[async_trait]
 impl Connector for RabbitMqConnector {
     fn metadata(&self) -> ConnectorMetadata {
@@ -665,6 +684,41 @@ impl Connector for RabbitMqConnector {
                                     c.protocol,
                                     c.channels.to_string(),
                                     c.state,
+                                ]
+                            })
+                            .collect(),
+                        row_resource_ids: vec![],
+                        row_highlights: vec![],
+                    });
+                }
+            }
+            if let Ok(channels) = self.mgmt_get::<Vec<MgmtChannel>>("/api/channels").await {
+                if !channels.is_empty() {
+                    tables.push(OverviewTable {
+                        title: "Channels".into(),
+                        columns: vec![
+                            "Channel".into(),
+                            "User".into(),
+                            "VHost".into(),
+                            "Prefetch".into(),
+                            "Unacked".into(),
+                            "Consumers".into(),
+                            "Confirm".into(),
+                            "State".into(),
+                        ],
+                        rows: channels
+                            .into_iter()
+                            .take(50)
+                            .map(|ch| {
+                                vec![
+                                    ch.name,
+                                    ch.user,
+                                    ch.vhost,
+                                    ch.prefetch_count.to_string(),
+                                    ch.messages_unacknowledged.to_string(),
+                                    ch.consumer_count.to_string(),
+                                    if ch.confirm { "yes" } else { "no" }.into(),
+                                    ch.state,
                                 ]
                             })
                             .collect(),
