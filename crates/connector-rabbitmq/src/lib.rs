@@ -368,6 +368,18 @@ struct MgmtObjectTotals {
     exchanges: u64,
 }
 
+#[derive(Deserialize, Default)]
+struct MgmtListener {
+    #[serde(default)]
+    node: String,
+    #[serde(default)]
+    protocol: String,
+    #[serde(default)]
+    ip_address: String,
+    #[serde(default)]
+    port: u16,
+}
+
 #[derive(Deserialize)]
 struct MgmtOverview {
     #[serde(default)]
@@ -376,6 +388,8 @@ struct MgmtOverview {
     object_totals: MgmtObjectTotals,
     #[serde(default)]
     message_stats: MgmtMessageStats,
+    #[serde(default)]
+    listeners: Vec<MgmtListener>,
 }
 
 #[derive(Deserialize)]
@@ -535,18 +549,8 @@ impl Connector for RabbitMqConnector {
                 let mut q_ids = Vec::new();
                 let mut q_hl = Vec::new();
                 for q in &queues {
-                    let unconsumed = q.messages_ready > 0 && q.consumers == 0;
-                    if unconsumed && attention.len() < 5 {
-                        attention.push(AttentionItem {
-                            resource_id: Some(format!("queue:{}", q.name)),
-                            title: format!("Queue '{}'", q.name),
-                            detail: format!("{} ready message(s) with 0 consumers", q.messages_ready),
-                            severity: "warn".into(),
-                            target_tab: Some("messages".into()),
-                        });
-                    }
                     q_ids.push(Some(format!("queue:{}", q.name)));
-                    q_hl.push(if unconsumed { Some("warn".into()) } else { None });
+                    q_hl.push(None);
                     q_rows.push(vec![
                         q.name.clone(),
                         q.queue_type.clone().unwrap_or_else(|| "classic".into()),
@@ -1574,23 +1578,58 @@ impl FailureStore for RabbitMqConnector {
 impl TopologyProvider for RabbitMqConnector {
     async fn topology(&self) -> connector_sdk::Result<Topology> {
         let nodes_raw: Vec<MgmtNode> = self.mgmt_get("/api/nodes").await?;
+        let ov = self.mgmt_get::<MgmtOverview>("/api/overview").await.ok();
+        let version = ov
+            .as_ref()
+            .map(|o| o.rabbitmq_version.clone())
+            .filter(|v| !v.is_empty());
+        let mgmt_host = self
+            .management_url
+            .as_deref()
+            .and_then(|u| u.split("://").nth(1))
+            .map(|rest| rest.split(['/', ':']).next().unwrap_or("127.0.0.1").to_string())
+            .unwrap_or_else(|| "127.0.0.1".to_string());
+
         let nodes = nodes_raw
             .into_iter()
-            .map(|n| TopologyNode {
-                id: n.name.clone(),
-                name: Some(n.name),
-                endpoint: None,
-                role: Some(NodeRole::Broker),
-                health: if n.running {
-                    Health::Healthy
-                } else {
-                    Health::Unhealthy
-                },
-                version: None,
-                metadata: BTreeMap::from([
-                    ("mem_used".into(), serde_json::json!(n.mem_used)),
-                    ("uptime".into(), serde_json::json!(n.uptime)),
-                ]),
+            .map(|n| {
+                let endpoint = ov
+                    .as_ref()
+                    .and_then(|o| {
+                        o.listeners
+                            .iter()
+                            .find(|l| {
+                                l.node == n.name && (l.protocol == "amqp" || l.protocol == "amqp/ssl")
+                            })
+                            .map(|l| {
+                                let host = if l.ip_address.is_empty()
+                                    || l.ip_address == "::"
+                                    || l.ip_address == "0.0.0.0"
+                                {
+                                    mgmt_host.as_str()
+                                } else {
+                                    l.ip_address.as_str()
+                                };
+                                format!("{host}:{}", l.port)
+                            })
+                    })
+                    .or_else(|| self.management_url.clone());
+                TopologyNode {
+                    id: n.name.clone(),
+                    name: Some(n.name),
+                    endpoint,
+                    role: Some(NodeRole::Broker),
+                    health: if n.running {
+                        Health::Healthy
+                    } else {
+                        Health::Unhealthy
+                    },
+                    version: version.clone(),
+                    metadata: BTreeMap::from([
+                        ("mem_used".into(), serde_json::json!(n.mem_used)),
+                        ("uptime".into(), serde_json::json!(n.uptime)),
+                    ]),
+                }
             })
             .collect();
         Ok(Topology {
