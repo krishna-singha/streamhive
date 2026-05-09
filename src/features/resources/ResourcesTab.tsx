@@ -319,6 +319,19 @@ export function ResourcesTab({ session }: { session: ConnectedSessionInfo }) {
                     color: details.attributes.state === "running" ? "#86efac" : "#fcd34d",
                   });
                 }
+                if (details.attributes?.node != null) {
+                  statCards.push({
+                    label: "Node",
+                    value: String(details.attributes.node),
+                  });
+                }
+                if (details.attributes?.memory != null) {
+                  const mib = Number(details.attributes.memory) / (1024 * 1024);
+                  statCards.push({
+                    label: "Memory",
+                    value: mib >= 1 ? `${mib.toFixed(1)} MiB` : `${Math.round(Number(details.attributes.memory) / 1024)} KiB`,
+                  });
+                }
                 if (details.children.length > 0 && !isBindings) {
                   statCards.push({ label: "Offset Range Total", value: String(totalApproxMsgs) });
                 }
@@ -377,6 +390,11 @@ export function ResourcesTab({ session }: { session: ConnectedSessionInfo }) {
                   "consumers",
                   "durable",
                   "state",
+                  "node",
+                  "memory",
+                  "auto_delete",
+                  "internal",
+                  "exclusive",
                 ]);
                 const extraAttrs = Object.fromEntries(
                   Object.entries(details.attributes).filter(([k]) => !cardKeys.has(k))
