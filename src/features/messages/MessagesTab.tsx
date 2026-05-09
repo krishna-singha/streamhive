@@ -19,7 +19,7 @@ export function MessagesTab({ session }: { session: ConnectedSessionInfo }) {
     const dlq = [".dlq", "-dlq", "_dlq", ".dead", "-dead", ".dlt"].some((sfx) =>
       lower.endsWith(sfx)
     );
-    return !internal && !dlq;
+    return !internal && !dlq && r.kind !== "exchange";
   });
   const effectiveResourceId =
     (selectedResourceId && resources.some((r) => r.id === selectedResourceId)

@@ -1550,11 +1550,23 @@ impl FailureStore for RabbitMqConnector {
                 "Target queue/exchange required for RabbitMQ DLQ retry",
             )
         })?;
+        self.consume_dlq_items(store, items, Some(&target)).await
+    }
+}
+
+impl RabbitMqConnector {
+    async fn consume_dlq_items(
+        &self,
+        store: &ResourceId,
+        items: &[MessageRef],
+        republish_target: Option<&ResourceId>,
+    ) -> connector_sdk::Result<Vec<ItemResult>> {
         let ch = self.channel().await?;
         let q = strip_prefix(store.as_str());
         let mut results = Vec::new();
         let wanted: std::collections::HashSet<&str> =
             items.iter().map(|i| i.id.as_str()).collect();
+        let mut requeue_tags = Vec::new();
 
         for idx in 0..100 {
             let Some(get_res) = ch
@@ -1565,64 +1577,85 @@ impl FailureStore for RabbitMqConnector {
                 break;
             };
             let msg = delivery_to_message(&get_res.delivery);
-            let id = msg.id.clone().unwrap_or_else(|| idx.to_string());
-            if wanted.contains(id.as_str()) {
-                let pub_res = self
-                    .publish(
-                        &target,
-                        NewMessage {
-                            key: msg.key,
-                            headers: msg.headers,
-                            payload: msg.payload,
-                            attributes: BTreeMap::new(),
-                        },
-                    )
-                    .await;
-                match pub_res {
-                    Ok(_) => {
-                        let _ = ch
-                            .basic_ack(get_res.delivery_tag, BasicAckOptions { multiple: false })
-                            .await;
-                        results.push(ItemResult {
-                            reference: MessageRef {
-                                id,
-                                position: None,
-                                receipt: None,
+            let msg_id = msg.id.clone().unwrap_or_else(|| idx.to_string());
+            let mgmt_fallback = format!("mgmt-{idx}");
+            let matched = wanted.contains(msg_id.as_str())
+                || wanted.contains(mgmt_fallback.as_str());
+            if matched {
+                let ref_id = if wanted.contains(msg_id.as_str()) {
+                    msg_id
+                } else {
+                    mgmt_fallback
+                };
+                if let Some(target) = republish_target {
+                    let pub_res = self
+                        .publish(
+                            target,
+                            NewMessage {
+                                key: msg.key,
+                                headers: msg.headers,
+                                payload: msg.payload,
+                                attributes: BTreeMap::new(),
                             },
-                            outcome: ItemOutcome::Ok,
-                        });
-                    }
-                    Err(e) => {
-                        let _ = ch
-                            .basic_nack(
-                                get_res.delivery_tag,
-                                BasicNackOptions {
-                                    multiple: false,
-                                    requeue: true,
+                        )
+                        .await;
+                    match pub_res {
+                        Ok(_) => {
+                            let _ = ch
+                                .basic_ack(get_res.delivery_tag, BasicAckOptions { multiple: false })
+                                .await;
+                            results.push(ItemResult {
+                                reference: MessageRef {
+                                    id: ref_id,
+                                    position: None,
+                                    receipt: None,
                                 },
-                            )
-                            .await;
-                        results.push(ItemResult {
-                            reference: MessageRef {
-                                id,
-                                position: None,
-                                receipt: None,
-                            },
-                            outcome: ItemOutcome::Failed { error: e.message },
-                        });
+                                outcome: ItemOutcome::Ok,
+                            });
+                        }
+                        Err(e) => {
+                            requeue_tags.push(get_res.delivery_tag);
+                            results.push(ItemResult {
+                                reference: MessageRef {
+                                    id: ref_id,
+                                    position: None,
+                                    receipt: None,
+                                },
+                                outcome: ItemOutcome::Failed { error: e.message },
+                            });
+                        }
                     }
+                } else {
+                    let _ = ch
+                        .basic_ack(get_res.delivery_tag, BasicAckOptions { multiple: false })
+                        .await;
+                    results.push(ItemResult {
+                        reference: MessageRef {
+                            id: ref_id,
+                            position: None,
+                            receipt: None,
+                        },
+                        outcome: ItemOutcome::Ok,
+                    });
                 }
             } else {
-                let _ = ch
-                    .basic_nack(
-                        get_res.delivery_tag,
-                        BasicNackOptions {
-                            multiple: false,
-                            requeue: true,
-                        },
-                    )
-                    .await;
+                requeue_tags.push(get_res.delivery_tag);
             }
+            if results.len() >= wanted.len() {
+                break;
+            }
+        }
+
+        for tag in requeue_tags {
+            let _ = ch
+                .basic_nack(
+                    tag,
+                    BasicNackOptions {
+                        multiple: false,
+                        requeue: true,
+                    },
+                )
+                .await;
         }
         Ok(results)
     }

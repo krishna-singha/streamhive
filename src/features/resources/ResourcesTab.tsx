@@ -3,6 +3,7 @@ import {
   ArrowLeft,
   Database,
   MoreVertical,
+  Plus,
   Radio,
   RefreshCw,
   RotateCcw,
@@ -61,6 +62,15 @@ export function ResourcesTab({ session }: { session: ConnectedSessionInfo }) {
     type: "delete" | "purge" | "recreate";
     resource: Resource;
   } | null>(null);
+  const [showCreate, setShowCreate] = useState(false);
+  const [createKind, setCreateKind] = useState<ResourceKind>(
+    session.metadata.kind === "kafka" ? "topic" : "queue"
+  );
+  const [createName, setCreateName] = useState("");
+  const [createDurable, setCreateDurable] = useState(true);
+  const [createExchangeType, setCreateExchangeType] = useState("topic");
+  const [createPartitions, setCreatePartitions] = useState(1);
+  const [creating, setCreating] = useState(false);
 
   const resources = resourcesByConn[session.connection_id] ?? [];
   const isInternal = (r: Resource) =>
@@ -892,6 +902,24 @@ export function ResourcesTab({ session }: { session: ConnectedSessionInfo }) {
         <button className="btn" onClick={() => loadResources(session.connection_id)}>
           <RefreshCw size={13} /> Refresh
         </button>
+        {session.capabilities.resource_create && !session.read_only && (
+          <button
+            className="btn btn-primary"
+            onClick={() => {
+              setCreateName("");
+              setCreateKind(
+                session.metadata.kind === "kafka"
+                  ? "topic"
+                  : session.metadata.kind === "nats"
+                    ? "stream"
+                    : "queue"
+              );
+              setShowCreate(true);
+            }}
+          >
+            <Plus size={13} /> Create
+          </button>
+        )}
         <span style={{ marginLeft: "auto", color: "var(--text-muted)", fontSize: 12 }}>
           {filtered.length} of {resources.length}
         </span>
@@ -926,6 +954,133 @@ export function ResourcesTab({ session }: { session: ConnectedSessionInfo }) {
           onConfirm={handleConfirm}
           onCancel={() => setConfirmAction(null)}
         />
+      )}
+
+      {showCreate && (
+        <div className="modal-backdrop">
+          <div className="modal-card" style={{ width: 420 }}>
+            <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: 12 }}>
+              <h3 style={{ margin: 0, fontSize: 15 }}>Create Resource</h3>
+              <button className="btn-icon" onClick={() => setShowCreate(false)}>
+                ×
+              </button>
+            </div>
+            <div style={{ display: "flex", flexDirection: "column", gap: 10 }}>
+              {session.metadata.kind === "rabbitmq" && (
+                <div>
+                  <div className="field-label">Resource Kind</div>
+                  <div className="seg-control">
+                    <button
+                      type="button"
+                      className={`seg-btn ${createKind === "queue" ? "active" : ""}`}
+                      onClick={() => setCreateKind("queue")}
+                    >
+                      Queue
+                    </button>
+                    <button
+                      type="button"
+                      className={`seg-btn ${createKind === "exchange" ? "active" : ""}`}
+                      onClick={() => setCreateKind("exchange")}
+                    >
+                      Exchange
+                    </button>
+                  </div>
+                </div>
+              )}
+
+              <label>
+                <div className="field-label">Name</div>
+                <input
+                  className="input mono"
+                  style={{ width: "100%" }}
+                  placeholder={createKind === "exchange" ? "e.g. orders.events" : "e.g. orders"}
+                  value={createName}
+                  onChange={(e) => setCreateName(e.target.value)}
+                />
+              </label>
+
+              {session.metadata.kind === "rabbitmq" && createKind === "exchange" && (
+                <div>
+                  <div className="field-label">Exchange Type</div>
+                  <div className="seg-control">
+                    {["topic", "direct", "fanout", "headers"].map((t) => (
+                      <button
+                        key={t}
+                        type="button"
+                        className={`seg-btn ${createExchangeType === t ? "active" : ""}`}
+                        onClick={() => setCreateExchangeType(t)}
+                      >
+                        {t}
+                      </button>
+                    ))}
+                  </div>
+                </div>
+              )}
+
+              {session.metadata.kind === "rabbitmq" && (
+                <label style={{ display: "flex", alignItems: "center", gap: 6, cursor: "pointer" }}>
+                  <input
+                    type="checkbox"
+                    checked={createDurable}
+                    onChange={(e) => setCreateDurable(e.target.checked)}
+                  />
+                  <span>Durable</span>
+                </label>
+              )}
+
+              {session.metadata.kind === "kafka" && (
+                <label>
+                  <div className="field-label">Partitions</div>
+                  <input
+                    type="number"
+                    className="input mono"
+                    style={{ width: "100%" }}
+                    min={1}
+                    value={createPartitions}
+                    onChange={(e) => setCreatePartitions(Math.max(1, Number(e.target.value) || 1))}
+                  />
+                </label>
+              )}
+
+              <div style={{ display: "flex", justifyContent: "flex-end", gap: 8, marginTop: 6 }}>
+                <button className="btn" onClick={() => setShowCreate(false)}>
+                  Cancel
+                </button>
+                <button
+                  className="btn btn-primary"
+                  disabled={creating || !createName.trim()}
+                  onClick={async () => {
+                    setCreating(true);
+                    try {
+                      const options: Record<string, unknown> =
+                        session.metadata.kind === "rabbitmq"
+                          ? createKind === "exchange"
+                            ? { durable: createDurable, type: createExchangeType }
+                            : { durable: createDurable }
+                          : session.metadata.kind === "kafka"
+                            ? { partitions: createPartitions }
+                            : {};
+                      await api.createResource(session.connection_id, {
+                        kind: createKind,
+                        name: createName.trim(),
+                        options,
+                      });
+                      await loadResources(session.connection_id);
+                      setStatus(`Created ${createKind} '${createName.trim()}'`);
+                      setShowCreate(false);
+                    } catch (e) {
+                      setError(extractErrorMessage(e));
+                    } finally {
+                      setCreating(false);
+                    }
+                  }}
+                >
+                  {creating ? "Creating..." : "Create"}
+                </button>
+              </div>
+            </div>
+          </div>
+        </div>
       )}
     </div>
   );
