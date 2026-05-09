@@ -1390,7 +1390,11 @@ impl FailureStore for RabbitMqConnector {
     async fn list_failure_stores(&self) -> connector_sdk::Result<Vec<FailureStoreInfo>> {
         let enc_vhost = urlencoding::encode(&self.vhost);
         let queues: Vec<MgmtQueue> = self.mgmt_get(&format!("/api/queues/{enc_vhost}")).await?;
+        let queue_map: std::collections::HashMap<&str, &MgmtQueue> =
+            queues.iter().map(|q| (q.name.as_str(), q)).collect();
+        let mut seen = std::collections::HashSet::new();
         let mut dlqs = Vec::new();
+
         for q in &queues {
             if let Some(dlx) = q.arguments.get("x-dead-letter-exchange").and_then(|v| v.as_str()) {
                 let target_q = q
@@ -1398,15 +1402,42 @@ impl FailureStore for RabbitMqConnector {
                     .get("x-dead-letter-routing-key")
                     .and_then(|v| v.as_str())
                     .map(String::from);
-                dlqs.push(FailureStoreInfo {
-                    id: ResourceId::new(target_q.clone().unwrap_or_else(|| dlx.to_string())),
-                    name: format!("DLQ for {} (dlx: {dlx})", q.name),
-                    target_resource: Some(ResourceId::new(format!("queue:{}", q.name))),
-                    native: true,
-                    count: None,
-                });
+                let store_name = target_q.clone().unwrap_or_else(|| dlx.to_string());
+                let store_id = format!("queue:{store_name}");
+                if seen.insert(store_id.clone()) {
+                    let count = queue_map.get(store_name.as_str()).map(|dq| dq.messages);
+                    dlqs.push(FailureStoreInfo {
+                        id: ResourceId::new(store_id),
+                        name: format!("DLQ for {} (dlx: {dlx})", q.name),
+                        target_resource: Some(ResourceId::new(format!("queue:{}", q.name))),
+                        native: true,
+                        count,
+                    });
+                }
             }
         }
+
+        const DLQ_SUFFIXES: [&str; 6] = [".dlq", "-dlq", "_dlq", ".dead", "-dead", ".dlt"];
+        for q in &queues {
+            let lower = q.name.to_lowercase();
+            if let Some(sfx) = DLQ_SUFFIXES.iter().find(|s| lower.ends_with(**s)) {
+                let store_id = format!("queue:{}", q.name);
+                if seen.insert(store_id.clone()) {
+                    let base = &q.name[..q.name.len() - sfx.len()];
+                    let target_resource = queue_map
+                        .contains_key(base)
+                        .then(|| ResourceId::new(format!("queue:{base}")));
+                    dlqs.push(FailureStoreInfo {
+                        id: ResourceId::new(store_id),
+                        name: q.name.clone(),
+                        target_resource,
+                        native: false,
+                        count: Some(q.messages),
+                    });
+                }
+            }
+        }
+
         Ok(dlqs)
     }
 
