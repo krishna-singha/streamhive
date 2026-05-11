@@ -25,6 +25,7 @@ export function TailTab({ session }: { session: ConnectedSessionInfo }) {
   const [startArg, setStartArg] = useState("");
   const [payloadFilter, setPayloadFilter] = useState("");
   const [keyFilter, setKeyFilter] = useState("");
+  const [eventFilter, setEventFilter] = useState<string>("all");
   const [tailId, setTailId] = useState<string | null>(null);
   const [paused, setPaused] = useState(false);
   const [droppedWhilePaused, setDroppedWhilePaused] = useState(0);
@@ -36,9 +37,26 @@ export function TailTab({ session }: { session: ConnectedSessionInfo }) {
   const tailIdRef = useRef(tailId);
   tailIdRef.current = tailId;
 
+  const getEventTag = (msg: Message): string | null => {
+    const h = msg.headers.find((hdr) => hdr.key === "event");
+    return h ? bytesToUtf8(h.value) : null;
+  };
+
+  const eventBadgeClass = (ev: string) => {
+    if (ev === "completed") return "badge badge-green";
+    if (ev === "failed" || ev === "error") return "badge badge-red";
+    if (ev === "waiting" || ev === "delayed" || ev === "paused") return "badge badge-amber";
+    return "badge";
+  };
+
+  const visibleMessages =
+    eventFilter === "all"
+      ? messages
+      : messages.filter((m) => getEventTag(m) === eventFilter);
+
   const parentRef = useRef<HTMLDivElement>(null);
   const rowVirtualizer = useVirtualizer({
-    count: messages.length,
+    count: visibleMessages.length,
     getScrollElement: () => parentRef.current,
     estimateSize: () => 32,
     overscan: 12,
@@ -235,8 +253,26 @@ export function TailTab({ session }: { session: ConnectedSessionInfo }) {
           <Trash2 size={13} /> Clear
         </button>
 
+        {session.metadata.kind === "bullmq" && (
+          <div className="seg-control" style={{ width: "auto" }}>
+            {["all", "added", "waiting", "active", "completed", "failed"].map((ev) => (
+              <button
+                key={ev}
+                type="button"
+                className={`seg-btn ${eventFilter === ev ? "active" : ""}`}
+                onClick={() => {
+                  setEventFilter(ev);
+                  setSelectedIdx(null);
+                }}
+              >
+                {ev === "all" ? "All" : ev}
+              </button>
+            ))}
+          </div>
+        )}
+
         <span style={{ marginLeft: "auto", fontSize: 12, color: "var(--text-muted)" }}>
-          {messages.length} / {RING_BUFFER_CAP}
+          {visibleMessages.length} / {RING_BUFFER_CAP}
           {droppedWhilePaused > 0 ? ` (${droppedWhilePaused} dropped while paused)` : ""}
         </span>
       </div>
@@ -251,7 +287,8 @@ export function TailTab({ session }: { session: ConnectedSessionInfo }) {
           </div>
           <div style={{ height: rowVirtualizer.getTotalSize(), position: "relative" }}>
             {rowVirtualizer.getVirtualItems().map((vRow) => {
-              const msg = messages[vRow.index];
+              const msg = visibleMessages[vRow.index];
+              const evTag = getEventTag(msg);
               return (
                 <div
                   key={vRow.index}
@@ -272,15 +309,23 @@ export function TailTab({ session }: { session: ConnectedSessionInfo }) {
                   <span className="mono truncate" style={{ color: "var(--accent)" }}>
                     {msg.key ? bytesToUtf8(msg.key) : "—"}
                   </span>
-                  <span className="mono truncate">
-                    {bytesToUtf8(msg.payload.slice(0, 160))}
+                  <span
+                    className="mono truncate"
+                    style={{ display: "inline-flex", alignItems: "center", gap: 6, minWidth: 0 }}
+                  >
+                    {evTag && (
+                      <span className={eventBadgeClass(evTag)} style={{ fontSize: 10, flexShrink: 0 }}>
+                        {evTag}
+                      </span>
+                    )}
+                    <span className="truncate">{bytesToUtf8(msg.payload.slice(0, 160))}</span>
                   </span>
                 </div>
               );
             })}
           </div>
         </div>
-        <PayloadInspector message={selectedIdx !== null ? messages[selectedIdx] ?? null : null} />
+        <PayloadInspector message={selectedIdx !== null ? visibleMessages[selectedIdx] ?? null : null} />
       </div>
     </div>
   );
