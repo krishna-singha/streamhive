@@ -1,13 +1,14 @@
 use async_trait::async_trait;
 use connector_sdk::{
     BrowseCapability, BrowseMode, BrowseQuery, Browser, CapabilitySet, CompiledTailFilter,
-    ConfigField, ConfigSchema, ConnectionInfo, Connector, ConnectorConfig, ConnectorFactory,
-    ConnectorMetadata, FailedItem, FailedPage, FailureStore, FailureStoreInfo, FieldKind,
-    FilterCapability, Header, ItemOutcome, ItemResult, Message, MessagePage, MessagePosition,
-    MessageRef, NewMessage, Page, PageRequest, PublishResult, Publisher, Resource,
-    ResourceDetails, ResourceDiscovery, ResourceId, ResourceKind, ResourcePage, RetryOptions,
-    Secrets, StartPoint, StartPointKind, TailCapability, TailEvent, TailHandle, TailMode,
-    TailOptions, Tailer, Topology, TopologyProvider,
+    ConfigEntry, ConfigField, ConfigSchema, ConnectionInfo, Connector, ConnectorConfig,
+    ConnectorError, ConnectorErrorKind, ConnectorFactory, ConnectorMetadata, FailedItem,
+    FailedPage, FailureStore, FailureStoreInfo, FieldKind, FilterCapability, Header, ItemOutcome,
+    ItemResult, Message, MessagePage, MessagePosition, MessageRef, NewMessage, Page, PageRequest,
+    PublishResult, Publisher, Resource, ResourceDelete, ResourceDetails, ResourceDiscovery,
+    ResourceId, ResourceKind, ResourcePage, ResourcePurge, RetryOptions, Secrets, StartPoint,
+    StartPointKind, TailCapability, TailEvent, TailHandle, TailMode, TailOptions, Tailer,
+    Topology, TopologyProvider,
 };
 use redis::Value;
 use redis_core::{value_to_string, RedisConfig, RedisCore};
@@ -119,6 +120,49 @@ impl BullMqConnector {
     }
 }
 
+struct BullQueueStats {
+    wait: i64,
+    active: i64,
+    delayed: i64,
+    failed: i64,
+    completed: i64,
+    paused: i64,
+    prioritized: i64,
+    waiting_children: i64,
+    repeat: i64,
+    is_paused: bool,
+}
+
+impl BullMqConnector {
+    async fn int_query(&self, op: &str, key: &str) -> i64 {
+        let mut cmd = redis::cmd(op);
+        cmd.arg(key);
+        match self.core.query_value(&cmd).await {
+            Ok(Value::Int(i)) => i,
+            _ => 0,
+        }
+    }
+
+    async fn queue_stats(&self, queue: &str) -> BullQueueStats {
+        let mut paused_cmd = redis::cmd("HEXISTS");
+        paused_cmd.arg(self.key(queue, "meta")).arg("paused");
+        let is_paused = matches!(self.core.query_value(&paused_cmd).await, Ok(Value::Int(1)));
+
+        BullQueueStats {
+            wait: self.int_query("LLEN", &self.key(queue, "wait")).await,
+            active: self.int_query("LLEN", &self.key(queue, "active")).await,
+            delayed: self.int_query("ZCARD", &self.key(queue, "delayed")).await,
+            failed: self.int_query("ZCARD", &self.key(queue, "failed")).await,
+            completed: self.int_query("ZCARD", &self.key(queue, "completed")).await,
+            paused: self.int_query("LLEN", &self.key(queue, "paused")).await,
+            prioritized: self.int_query("ZCARD", &self.key(queue, "prioritized")).await,
+            waiting_children: self.int_query("ZCARD", &self.key(queue, "waiting-children")).await,
+            repeat: self.int_query("ZCARD", &self.key(queue, "repeat")).await,
+            is_paused,
+        }
+    }
+}
+
 #[async_trait]
 impl Connector for BullMqConnector {
     fn metadata(&self) -> ConnectorMetadata {
@@ -134,8 +178,8 @@ impl Connector for BullMqConnector {
             resource_discovery: true,
             resource_create: false,
             resource_update: false,
-            resource_delete: false,
-            resource_purge: false,
+            resource_delete: true,
+            resource_purge: true,
             publish: true,
             browse: Some(BrowseCapability {
                 mode: BrowseMode::ReadOnly,
@@ -184,63 +228,61 @@ impl Connector for BullMqConnector {
         let mut total_wait = 0i64;
         let mut total_active = 0i64;
         let mut total_delayed = 0i64;
+        let mut total_paused = 0i64;
+        let mut total_prioritized = 0i64;
+        let mut total_waiting_children = 0i64;
         let mut total_failed = 0i64;
         let mut total_completed = 0i64;
+        let mut total_repeat = 0i64;
+        let mut paused_queues = 0usize;
         let mut rows = Vec::new();
         let mut row_ids = Vec::new();
         let mut row_hl = Vec::new();
         let mut attention = Vec::new();
 
         for q in &queues {
-            let get_len = |op: &str, suffix: &str| {
-                let mut cmd = redis::cmd(op);
-                cmd.arg(self.key(&q.name, suffix));
-                cmd
-            };
-            let wait = match self.core.query_value(&get_len("LLEN", "wait")).await {
-                Ok(Value::Int(i)) => i,
-                _ => 0,
-            };
-            let active = match self.core.query_value(&get_len("LLEN", "active")).await {
-                Ok(Value::Int(i)) => i,
-                _ => 0,
-            };
-            let delayed = match self.core.query_value(&get_len("ZCARD", "delayed")).await {
-                Ok(Value::Int(i)) => i,
-                _ => 0,
-            };
-            let failed = match self.core.query_value(&get_len("ZCARD", "failed")).await {
-                Ok(Value::Int(i)) => i,
-                _ => 0,
-            };
-            let completed = match self.core.query_value(&get_len("ZCARD", "completed")).await {
-                Ok(Value::Int(i)) => i,
-                _ => 0,
-            };
-            total_wait += wait;
-            total_active += active;
-            total_delayed += delayed;
-            total_failed += failed;
-            total_completed += completed;
+            let st = self.queue_stats(&q.name).await;
+            total_wait += st.wait;
+            total_active += st.active;
+            total_delayed += st.delayed;
+            total_paused += st.paused;
+            total_prioritized += st.prioritized;
+            total_waiting_children += st.waiting_children;
+            total_failed += st.failed;
+            total_completed += st.completed;
+            total_repeat += st.repeat;
+            if st.is_paused {
+                paused_queues += 1;
+            }
 
-            if failed > 0 && attention.len() < 5 {
+            if st.failed > 0 && attention.len() < 5 {
                 attention.push(AttentionItem {
                     resource_id: Some(q.name.clone()),
                     title: format!("BullMQ Queue '{}'", q.name),
-                    detail: format!("{failed} failed job(s), {wait} waiting"),
+                    detail: format!("{} failed job(s), {} waiting", st.failed, st.wait),
                     severity: "error".into(),
                     target_tab: Some("failures".into()),
                 });
             }
             row_ids.push(Some(q.name.clone()));
-            row_hl.push(if failed > 0 { Some("error".into()) } else { None });
+            row_hl.push(if st.failed > 0 {
+                Some("error".into())
+            } else if st.is_paused {
+                Some("warn".into())
+            } else {
+                None
+            });
             rows.push(vec![
                 q.name.clone(),
-                wait.to_string(),
-                active.to_string(),
-                delayed.to_string(),
-                failed.to_string(),
-                completed.to_string(),
+                if st.is_paused { "paused" } else { "active" }.into(),
+                st.wait.to_string(),
+                st.active.to_string(),
+                st.delayed.to_string(),
+                st.paused.to_string(),
+                st.prioritized.to_string(),
+                st.failed.to_string(),
+                st.completed.to_string(),
+                st.repeat.to_string(),
             ]);
         }
 
@@ -252,8 +294,12 @@ impl Connector for BullMqConnector {
             },
             OverviewStat {
                 label: "Queues".into(),
-                value: queues.len().to_string(),
-                tone: None,
+                value: if paused_queues > 0 {
+                    format!("{} ({paused_queues} paused)", queues.len())
+                } else {
+                    queues.len().to_string()
+                },
+                tone: if paused_queues > 0 { Some("warn".into()) } else { None },
             },
             OverviewStat {
                 label: "Waiting".into(),
@@ -271,6 +317,21 @@ impl Connector for BullMqConnector {
                 tone: None,
             },
             OverviewStat {
+                label: "Paused".into(),
+                value: total_paused.to_string(),
+                tone: if total_paused > 0 { Some("warn".into()) } else { None },
+            },
+            OverviewStat {
+                label: "Prioritized".into(),
+                value: total_prioritized.to_string(),
+                tone: None,
+            },
+            OverviewStat {
+                label: "Waiting Children".into(),
+                value: total_waiting_children.to_string(),
+                tone: None,
+            },
+            OverviewStat {
                 label: "Failed".into(),
                 value: total_failed.to_string(),
                 tone: Some(if total_failed > 0 { "error" } else { "ok" }.into()),
@@ -278,6 +339,11 @@ impl Connector for BullMqConnector {
             OverviewStat {
                 label: "Completed".into(),
                 value: total_completed.to_string(),
+                tone: None,
+            },
+            OverviewStat {
+                label: "Repeatable".into(),
+                value: total_repeat.to_string(),
                 tone: None,
             },
         ];
@@ -288,11 +354,15 @@ impl Connector for BullMqConnector {
                 title: "BullMQ Queues".into(),
                 columns: vec![
                     "Queue".into(),
+                    "Status".into(),
                     "Waiting".into(),
                     "Active".into(),
                     "Delayed".into(),
+                    "Paused".into(),
+                    "Prioritized".into(),
                     "Failed".into(),
                     "Completed".into(),
+                    "Repeatable".into(),
                 ],
                 rows,
                 row_resource_ids: row_ids,
@@ -307,6 +377,12 @@ impl Connector for BullMqConnector {
     }
 
     fn as_resource_discovery(&self) -> Option<&dyn ResourceDiscovery> {
+        Some(self)
+    }
+    fn as_resource_delete(&self) -> Option<&dyn ResourceDelete> {
+        Some(self)
+    }
+    fn as_resource_purge(&self) -> Option<&dyn ResourcePurge> {
         Some(self)
     }
     fn as_publisher(&self) -> Option<&dyn Publisher> {
@@ -333,30 +409,60 @@ impl ResourceDiscovery for BullMqConnector {
         _parent: Option<&ResourceId>,
         page: PageRequest,
     ) -> connector_sdk::Result<ResourcePage> {
-        let pattern = format!("{}:*:meta", self.prefix);
-        let keys = self.core.scan_keys(&pattern, 500).await?;
+        let pattern = format!("{}:*", self.prefix);
+        let keys = self.core.scan_keys(&pattern, 1000).await?;
+        let prefix_colon = format!("{}:", self.prefix);
+        const QUEUE_SUFFIXES: [&str; 11] = [
+            ":meta",
+            ":wait",
+            ":active",
+            ":delayed",
+            ":failed",
+            ":completed",
+            ":paused",
+            ":prioritized",
+            ":waiting-children",
+            ":repeat",
+            ":id",
+        ];
         let mut names = BTreeSet::new();
         for k in keys {
-            if let Some(rest) = k.strip_prefix(&format!("{}:", self.prefix)) {
-                if let Some(q) = rest.strip_suffix(":meta") {
-                    names.insert(q.to_string());
+            if let Some(rest) = k.strip_prefix(&prefix_colon) {
+                for sfx in QUEUE_SUFFIXES {
+                    if let Some(q) = rest.strip_suffix(sfx) {
+                        if !q.is_empty() && !q.contains(':') {
+                            names.insert(q.to_string());
+                        }
+                        break;
+                    }
                 }
             }
         }
-        let all: Vec<Resource> = names
-            .into_iter()
-            .map(|q| Resource {
+        let all_names: Vec<String> = names.into_iter().collect();
+        let limit = PageRequest::bounded(page.limit, 200);
+        let offset: usize = page.cursor.as_deref().and_then(|c| c.parse().ok()).unwrap_or(0);
+        let slice: Vec<String> = all_names.iter().skip(offset).take(limit).cloned().collect();
+        let mut items = Vec::with_capacity(slice.len());
+        for q in slice {
+            let st = self.queue_stats(&q).await;
+            items.push(Resource {
                 id: ResourceId::new(&q),
                 kind: ResourceKind::JobQueue,
                 name: q,
                 parent: None,
-                metadata: BTreeMap::new(),
-            })
-            .collect();
-        let limit = PageRequest::bounded(page.limit, 200);
-        let offset: usize = page.cursor.as_deref().and_then(|c| c.parse().ok()).unwrap_or(0);
-        let items: Vec<Resource> = all.iter().skip(offset).take(limit).cloned().collect();
-        let next_cursor = if offset + items.len() < all.len() {
+                metadata: BTreeMap::from([
+                    ("waiting".into(), serde_json::json!(st.wait)),
+                    ("active".into(), serde_json::json!(st.active)),
+                    ("delayed".into(), serde_json::json!(st.delayed)),
+                    ("paused".into(), serde_json::json!(st.paused)),
+                    ("prioritized".into(), serde_json::json!(st.prioritized)),
+                    ("failed".into(), serde_json::json!(st.failed)),
+                    ("completed".into(), serde_json::json!(st.completed)),
+                    ("is_paused".into(), serde_json::json!(st.is_paused)),
+                ]),
+            });
+        }
+        let next_cursor = if offset + items.len() < all_names.len() {
             Some((offset + items.len()).to_string())
         } else {
             None
@@ -365,33 +471,96 @@ impl ResourceDiscovery for BullMqConnector {
     }
 
     async fn describe(&self, id: &ResourceId) -> connector_sdk::Result<ResourceDetails> {
-        let mut wait_cmd = redis::cmd("LLEN");
-        wait_cmd.arg(self.key(id.as_str(), "wait"));
-        let wait_len = match self.core.query_value(&wait_cmd).await {
-            Ok(Value::Int(i)) => i,
-            _ => 0,
-        };
-        let mut fail_cmd = redis::cmd("ZCARD");
-        fail_cmd.arg(self.key(id.as_str(), "failed"));
-        let fail_len = match self.core.query_value(&fail_cmd).await {
-            Ok(Value::Int(i)) => i,
-            _ => 0,
-        };
+        let q = id.as_str();
+        let st = self.queue_stats(q).await;
+        let mut meta_cmd = redis::cmd("HGETALL");
+        meta_cmd.arg(self.key(q, "meta"));
+        let mut configs = vec![ConfigEntry {
+            name: "status".into(),
+            value: Some(if st.is_paused { "paused" } else { "active" }.into()),
+            source: Some("queue".into()).unwrap(),
+            is_read_only: true,
+            is_sensitive: false,
+        }];
+        if let Ok(Value::Array(items)) = self.core.query_value(&meta_cmd).await {
+            for pair in items.chunks_exact(2) {
+                if let Some(k) = value_to_string(&pair[0]) {
+                    configs.push(ConfigEntry {
+                        name: k,
+                        value: value_to_string(&pair[1]),
+                        source: "meta".into(),
+                        is_read_only: true,
+                        is_sensitive: false,
+                    });
+                }
+            }
+        }
         Ok(ResourceDetails {
             resource: Resource {
                 id: id.clone(),
                 kind: ResourceKind::JobQueue,
-                name: id.as_str().to_string(),
+                name: q.to_string(),
                 parent: None,
                 metadata: BTreeMap::new(),
             },
             attributes: BTreeMap::from([
-                ("waiting".into(), serde_json::json!(wait_len)),
-                ("failed".into(), serde_json::json!(fail_len)),
+                ("status".into(), serde_json::json!(if st.is_paused { "paused" } else { "active" })),
+                ("waiting".into(), serde_json::json!(st.wait)),
+                ("active".into(), serde_json::json!(st.active)),
+                ("delayed".into(), serde_json::json!(st.delayed)),
+                ("paused".into(), serde_json::json!(st.paused)),
+                ("prioritized".into(), serde_json::json!(st.prioritized)),
+                ("waiting_children".into(), serde_json::json!(st.waiting_children)),
+                ("failed".into(), serde_json::json!(st.failed)),
+                ("completed".into(), serde_json::json!(st.completed)),
+                ("repeatable".into(), serde_json::json!(st.repeat)),
             ]),
             children: vec![],
-            configs: vec![],
+            configs,
         })
+    }
+}
+
+#[async_trait]
+impl ResourcePurge for BullMqConnector {
+    async fn purge(&self, id: &ResourceId) -> connector_sdk::Result<()> {
+        let q = id.as_str();
+        let mut cmd = redis::cmd("DEL");
+        for sfx in [
+            "wait",
+            "paused",
+            "delayed",
+            "prioritized",
+            "failed",
+            "completed",
+            "waiting-children",
+        ] {
+            cmd.arg(self.key(q, sfx));
+        }
+        self.core.query_value(&cmd).await.map(|_| ())
+    }
+}
+
+#[async_trait]
+impl ResourceDelete for BullMqConnector {
+    async fn delete(&self, id: &ResourceId) -> connector_sdk::Result<()> {
+        let q = id.as_str();
+        let pattern = format!("{}:{q}:*", self.prefix);
+        let keys = self.core.scan_keys(&pattern, 2000).await?;
+        if keys.is_empty() {
+            return Err(ConnectorError::new(
+                ConnectorErrorKind::NotFound,
+                format!("BullMQ queue '{q}' not found"),
+            ));
+        }
+        for chunk in keys.chunks(200) {
+            let mut cmd = redis::cmd("DEL");
+            for k in chunk {
+                cmd.arg(k);
+            }
+            self.core.query_value(&cmd).await?;
+        }
+        Ok(())
     }
 }
 

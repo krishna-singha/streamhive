@@ -43,6 +43,17 @@ function formatResourceMetadata(r: Resource): string {
     if (m.durable != null) parts.push(m.durable ? "durable" : "transient");
     if (parts.length > 0) return parts.join(" · ");
   }
+  if (r.kind === "job_queue" && m.waiting != null) {
+    const parts = [
+      m.is_paused ? "paused" : "active",
+      `${m.waiting} waiting`,
+      `${m.active ?? 0} active`,
+      `${m.delayed ?? 0} delayed`,
+      `${m.failed ?? 0} failed`,
+      `${m.completed ?? 0} completed`,
+    ];
+    return parts.join(" · ");
+  }
   return Object.keys(m).length > 0 ? JSON.stringify(m) : "—";
 }
 
@@ -322,6 +333,34 @@ export function ResourcesTab({ session }: { session: ConnectedSessionInfo }) {
                     value: details.attributes.durable ? "yes" : "no",
                   });
                 }
+                if (details.attributes?.status != null) {
+                  const st = String(details.attributes.status);
+                  statCards.push({
+                    label: "Status",
+                    value: st,
+                    color: st === "paused" ? "#fcd34d" : "#86efac",
+                  });
+                }
+                for (const [k, label, color] of [
+                  ["waiting", "Waiting", undefined],
+                  ["active", "Active", "#93c5fd"],
+                  ["delayed", "Delayed", undefined],
+                  ["paused", "Paused", undefined],
+                  ["prioritized", "Prioritized", undefined],
+                  ["waiting_children", "Waiting Children", undefined],
+                  ["failed", "Failed", "#fca5a5"],
+                  ["completed", "Completed", "#86efac"],
+                  ["repeatable", "Repeatable", undefined],
+                ] as const) {
+                  if (details.attributes?.[k] != null) {
+                    const val = Number(details.attributes[k]);
+                    statCards.push({
+                      label,
+                      value: String(val),
+                      color: k === "failed" && val === 0 ? "#86efac" : color,
+                    });
+                  }
+                }
                 if (details.attributes?.state != null) {
                   statCards.push({
                     label: "State",
@@ -405,6 +444,16 @@ export function ResourcesTab({ session }: { session: ConnectedSessionInfo }) {
                   "auto_delete",
                   "internal",
                   "exclusive",
+                  "status",
+                  "waiting",
+                  "active",
+                  "delayed",
+                  "paused",
+                  "prioritized",
+                  "waiting_children",
+                  "failed",
+                  "completed",
+                  "repeatable",
                 ]);
                 const extraAttrs = Object.fromEntries(
                   Object.entries(details.attributes).filter(([k]) => !cardKeys.has(k))
