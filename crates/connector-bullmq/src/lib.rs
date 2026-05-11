@@ -667,7 +667,9 @@ impl Tailer for BullMqConnector {
             StartPoint::Earliest => "0-0".to_string(),
             _ => "$".to_string(),
         };
-        let events_key = self.key(source.as_str(), "events");
+        let queue_name = source.as_str().to_string();
+        let prefix = self.prefix.clone();
+        let events_key = self.key(&queue_name, "events");
         let core = self.core.clone();
         let (tx, rx) = mpsc::channel(256);
         let cancel = CancellationToken::new();
@@ -699,12 +701,72 @@ impl Tailer for BullMqConnector {
                                                 if parts.len() == 2 {
                                                     let id = value_to_string(&parts[0]).unwrap_or_default();
                                                     last_id = id.clone();
+
+                                                    let mut obj = serde_json::Map::new();
+                                                    let mut event_name: Option<String> = None;
+                                                    let mut job_id: Option<String> = None;
+                                                    if let Value::Array(kv) = &parts[1] {
+                                                        for pair in kv.chunks_exact(2) {
+                                                            if let Some(k) = value_to_string(&pair[0]) {
+                                                                let v = value_to_string(&pair[1]).unwrap_or_default();
+                                                                if k == "event" {
+                                                                    event_name = Some(v.clone());
+                                                                } else if k == "jobId" {
+                                                                    job_id = Some(v.clone());
+                                                                }
+                                                                let parsed = serde_json::from_str::<serde_json::Value>(&v)
+                                                                    .unwrap_or(serde_json::Value::String(v));
+                                                                obj.insert(k, parsed);
+                                                            }
+                                                        }
+                                                    }
+
+                                                    let mut headers = Vec::new();
+                                                    if let Some(ref ev) = event_name {
+                                                        headers.push(Header {
+                                                            key: "event".into(),
+                                                            value: ev.as_bytes().to_vec(),
+                                                        });
+                                                    }
+                                                    if let Some(ref jid) = job_id {
+                                                        headers.push(Header {
+                                                            key: "jobId".into(),
+                                                            value: jid.as_bytes().to_vec(),
+                                                        });
+                                                        let job_key = format!("{prefix}:{queue_name}:{jid}");
+                                                        let mut hcmd = redis::cmd("HGETALL");
+                                                        hcmd.arg(&job_key);
+                                                        if let Ok(Value::Array(hitems)) = core.query_value(&hcmd).await {
+                                                            for hpair in hitems.chunks_exact(2) {
+                                                                if let Some(hk) = value_to_string(&hpair[0]) {
+                                                                    if matches!(hk.as_str(), "name" | "data" | "failedReason" | "returnvalue") {
+                                                                        let hv = value_to_string(&hpair[1]).unwrap_or_default();
+                                                                        let parsed = if hk == "data" || hk == "returnvalue" {
+                                                                            serde_json::from_str::<serde_json::Value>(&hv)
+                                                                                .unwrap_or(serde_json::Value::String(hv))
+                                                                        } else {
+                                                                            serde_json::Value::String(hv)
+                                                                        };
+                                                                        obj.entry(hk).or_insert(parsed);
+                                                                    }
+                                                                }
+                                                            }
+                                                        }
+                                                    }
+
+                                                    let ts = id
+                                                        .split('-')
+                                                        .next()
+                                                        .and_then(|ms| ms.parse::<i64>().ok());
+                                                    let payload = serde_json::to_vec_pretty(&serde_json::Value::Object(obj))
+                                                        .unwrap_or_else(|_| format!("{:?}", parts[1]).into_bytes());
+
                                                     let m = Message {
                                                         id: Some(id.clone()),
-                                                        key: None,
-                                                        headers: vec![],
-                                                        payload: format!("{:?}", parts[1]).into_bytes(),
-                                                        timestamp: None,
+                                                        key: job_id.map(|j| j.into_bytes()),
+                                                        headers,
+                                                        payload,
+                                                        timestamp: ts,
                                                         position: Some(MessagePosition::BullMqEvent { id }),
                                                         metadata: BTreeMap::new(),
                                                     };
