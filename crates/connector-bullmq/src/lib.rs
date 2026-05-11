@@ -695,6 +695,29 @@ impl Browser for BullMqConnector {
         message_id: &str,
     ) -> connector_sdk::Result<()> {
         let q = source.as_str();
+        if message_id == "state:completed" {
+            let comp_key = self.key(q, "completed");
+            let mut zrange = redis::cmd("ZRANGE");
+            zrange.arg(&comp_key).arg(0).arg(-1);
+            if let Ok(Value::Array(ids)) = self.core.query_value(&zrange).await {
+                let job_keys: Vec<String> = ids
+                    .into_iter()
+                    .filter_map(|v| value_to_string(&v))
+                    .map(|id| self.key(q, &id))
+                    .collect();
+                for chunk in job_keys.chunks(200) {
+                    let mut del = redis::cmd("DEL");
+                    for k in chunk {
+                        del.arg(k);
+                    }
+                    let _ = self.core.query_value(&del).await;
+                }
+            }
+            let mut del_comp = redis::cmd("DEL");
+            del_comp.arg(&comp_key);
+            self.core.query_value(&del_comp).await?;
+            return Ok(());
+        }
         let job_id = message_id.strip_prefix("job:").unwrap_or(message_id);
         for suffix in ["wait", "paused", "active"] {
             let mut cmd = redis::cmd("LREM");

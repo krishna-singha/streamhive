@@ -30,6 +30,7 @@ export function MessagesTab({ session }: { session: ConnectedSessionInfo }) {
   const [nextCursor, setNextCursor] = useState<string | null>(null);
   const [selectedIdx, setSelectedIdx] = useState<number | null>(null);
   const [confirmClearAll, setConfirmClearAll] = useState(false);
+  const [confirmClearCompleted, setConfirmClearCompleted] = useState(false);
   const [startKind, setStartKind] = useState<"earliest" | "latest" | "offset" | "timestamp">("earliest");
   const [partitionFilter, setPartitionFilter] = useState<string>("");
   const [offsetVal, setOffsetVal] = useState("0");
@@ -165,6 +166,15 @@ export function MessagesTab({ session }: { session: ConnectedSessionInfo }) {
             Load Next Page
           </button>
         )}
+        {session.metadata.kind === "bullmq" && !session.read_only && effectiveResourceId && (
+          <button
+            className="btn"
+            onClick={() => setConfirmClearCompleted(true)}
+            disabled={loading}
+          >
+            <Trash2 size={13} /> Clear Completed
+          </button>
+        )}
         {session.capabilities.resource_purge && !session.read_only && effectiveResourceId && (
           <button
             className="btn btn-danger"
@@ -266,6 +276,35 @@ export function MessagesTab({ session }: { session: ConnectedSessionInfo }) {
         </div>
         <PayloadInspector message={selectedIdx !== null ? messages[selectedIdx] ?? null : null} />
       </div>
+
+      {confirmClearCompleted && (
+        <ConfirmDialog
+          title="Clear Completed Jobs"
+          description={`This will remove all completed jobs in '${resources.find((r) => r.id === effectiveResourceId)?.name ?? effectiveResourceId}', keeping waiting, active, and delayed jobs untouched.`}
+          confirmLabel="Clear Completed"
+          onConfirm={async () => {
+            setConfirmClearCompleted(false);
+            try {
+              await api.deleteMessage(
+                session.connection_id,
+                effectiveResourceId,
+                "state:completed"
+              );
+              setMessages((prev) =>
+                prev.filter((m) => {
+                  const st = m.headers.find((h) => h.key === "state");
+                  return !st || bytesToUtf8(st.value) !== "completed";
+                })
+              );
+              setSelectedIdx(null);
+              setStatus("Cleared completed jobs");
+            } catch (err) {
+              setError(extractErrorMessage(err));
+            }
+          }}
+          onCancel={() => setConfirmClearCompleted(false)}
+        />
+      )}
 
       {confirmClearAll && (
         <ConfirmDialog
