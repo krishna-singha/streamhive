@@ -32,4 +32,8 @@ pub trait Browser: Send + Sync {
     fn browse_mode(&self) -> BrowseMode;
 
     async fn browse(&self, source: &ResourceId, query: BrowseQuery) -> Result<MessagePage>;
+
+    async fn delete_message(&self, _source: &ResourceId, _message_id: &str) -> Result<()> {
+        Err(crate::ConnectorError::unsupported("delete_message"))
+    }
 }

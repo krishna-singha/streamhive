@@ -49,6 +49,7 @@ pub fn run() {
             commands::update_resource,
             commands::delete_resource,
             commands::purge_resource,
+            commands::delete_message,
             commands::browse_messages,
             commands::publish_message,
             commands::start_tail,

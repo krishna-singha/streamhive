@@ -103,6 +103,9 @@ export const api = {
   purgeResource: (connectionId: string, id: string) =>
     invoke<void>("purge_resource", { connectionId, id }),
 
+  deleteMessage: (connectionId: string, source: string, messageId: string) =>
+    invoke<void>("delete_message", { connectionId, source, messageId }),
+
   browseMessages: (
     connectionId: string,
     source: string,

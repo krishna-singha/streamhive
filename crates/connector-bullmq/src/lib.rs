@@ -688,6 +688,29 @@ impl Browser for BullMqConnector {
             next_cursor: None,
         })
     }
+
+    async fn delete_message(
+        &self,
+        source: &ResourceId,
+        message_id: &str,
+    ) -> connector_sdk::Result<()> {
+        let q = source.as_str();
+        let job_id = message_id.strip_prefix("job:").unwrap_or(message_id);
+        for suffix in ["wait", "paused", "active"] {
+            let mut cmd = redis::cmd("LREM");
+            cmd.arg(self.key(q, suffix)).arg(0).arg(job_id);
+            let _ = self.core.query_value(&cmd).await;
+        }
+        for suffix in ["prioritized", "delayed", "completed", "failed", "waiting-children"] {
+            let mut cmd = redis::cmd("ZREM");
+            cmd.arg(self.key(q, suffix)).arg(job_id);
+            let _ = self.core.query_value(&cmd).await;
+        }
+        let mut del = redis::cmd("DEL");
+        del.arg(self.key(q, job_id));
+        self.core.query_value(&del).await?;
+        Ok(())
+    }
 }
 
 #[async_trait]

@@ -1,14 +1,15 @@
 import { useEffect, useRef, useState } from "react";
 import { useVirtualizer } from "@tanstack/react-virtual";
-import { RefreshCw } from "lucide-react";
+import { RefreshCw, Trash2 } from "lucide-react";
 import { api } from "../../api/client";
+import { ConfirmDialog } from "../../components/ConfirmDialog";
 import { formatPosition, PayloadInspector } from "../../components/PayloadInspector";
 import { extractErrorMessage, useAppStore } from "../../stores/useAppStore";
 import type { BrowseStart, ConnectedSessionInfo, Message } from "../../types/streamhive";
 import { bytesToUtf8, formatTimestamp } from "../../utils/payload";
 
 export function MessagesTab({ session }: { session: ConnectedSessionInfo }) {
-  const { resourcesByConn, selectedResourceId, selectResource, setError } = useAppStore();
+  const { resourcesByConn, selectedResourceId, selectResource, setError, setStatus } = useAppStore();
   const resources = (resourcesByConn[session.connection_id] ?? []).filter((r) => {
     const lower = r.name.toLowerCase();
     const internal =
@@ -28,6 +29,7 @@ export function MessagesTab({ session }: { session: ConnectedSessionInfo }) {
   const [messages, setMessages] = useState<Message[]>([]);
   const [nextCursor, setNextCursor] = useState<string | null>(null);
   const [selectedIdx, setSelectedIdx] = useState<number | null>(null);
+  const [confirmClearAll, setConfirmClearAll] = useState(false);
   const [startKind, setStartKind] = useState<"earliest" | "latest" | "offset" | "timestamp">("earliest");
   const [partitionFilter, setPartitionFilter] = useState<string>("");
   const [offsetVal, setOffsetVal] = useState("0");
@@ -163,6 +165,15 @@ export function MessagesTab({ session }: { session: ConnectedSessionInfo }) {
             Load Next Page
           </button>
         )}
+        {session.capabilities.resource_purge && !session.read_only && effectiveResourceId && (
+          <button
+            className="btn btn-danger"
+            onClick={() => setConfirmClearAll(true)}
+            disabled={loading}
+          >
+            <Trash2 size={13} /> Clear All
+          </button>
+        )}
         <span style={{ marginLeft: "auto", color: "var(--text-muted)", fontSize: 12 }}>
           {messages.length} loaded
         </span>
@@ -188,6 +199,8 @@ export function MessagesTab({ session }: { session: ConnectedSessionInfo }) {
                   : stateTag === "waiting" || stateTag === "delayed" || stateTag === "paused"
                     ? "badge badge-amber"
                     : "badge";
+              const canDeleteOne =
+                session.metadata.kind === "bullmq" && !session.read_only && !!msg.id;
               return (
                 <div
                   key={vRow.index}
@@ -217,7 +230,34 @@ export function MessagesTab({ session }: { session: ConnectedSessionInfo }) {
                         {stateTag}
                       </span>
                     )}
-                    <span className="truncate">{preview}</span>
+                    <span className="truncate" style={{ flex: 1 }}>
+                      {preview}
+                    </span>
+                    {canDeleteOne && (
+                      <button
+                        className="btn-icon"
+                        title="Delete this job"
+                        style={{ flexShrink: 0, color: "var(--red)" }}
+                        onClick={async (e) => {
+                          e.stopPropagation();
+                          if (!msg.id) return;
+                          try {
+                            await api.deleteMessage(
+                              session.connection_id,
+                              effectiveResourceId,
+                              msg.id
+                            );
+                            setMessages((prev) => prev.filter((_, idx) => idx !== vRow.index));
+                            if (selectedIdx === vRow.index) setSelectedIdx(null);
+                            setStatus(`Deleted job '${msg.id}'`);
+                          } catch (err) {
+                            setError(extractErrorMessage(err));
+                          }
+                        }}
+                      >
+                        <Trash2 size={12} />
+                      </button>
+                    )}
                   </span>
                 </div>
               );
@@ -226,6 +266,27 @@ export function MessagesTab({ session }: { session: ConnectedSessionInfo }) {
         </div>
         <PayloadInspector message={selectedIdx !== null ? messages[selectedIdx] ?? null : null} />
       </div>
+
+      {confirmClearAll && (
+        <ConfirmDialog
+          title="Clear All Messages"
+          description={`This will purge all messages in '${resources.find((r) => r.id === effectiveResourceId)?.name ?? effectiveResourceId}'.`}
+          confirmLabel="Clear All"
+          onConfirm={async () => {
+            setConfirmClearAll(false);
+            try {
+              await api.purgeResource(session.connection_id, effectiveResourceId);
+              setMessages([]);
+              setNextCursor(null);
+              setSelectedIdx(null);
+              setStatus("Cleared all messages");
+            } catch (err) {
+              setError(extractErrorMessage(err));
+            }
+          }}
+          onCancel={() => setConfirmClearAll(false)}
+        />
+      )}
     </div>
   );
 }

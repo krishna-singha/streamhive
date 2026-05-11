@@ -376,6 +376,24 @@ pub async fn purge_resource(
 }
 
 #[tauri::command]
+pub async fn delete_message(
+    state: State<'_, AppState>,
+    connection_id: String,
+    source: ResourceId,
+    message_id: String,
+) -> connector_sdk::Result<()> {
+    let session = state.get_session(&connection_id)?;
+    if session.file.read_only {
+        return Err(ConnectorError::read_only("delete_message"));
+    }
+    let browser = session
+        .connector
+        .as_browser()
+        .ok_or_else(|| ConnectorError::unsupported("delete_message"))?;
+    with_timeout(REQUEST_TIMEOUT, browser.delete_message(&source, &message_id)).await
+}
+
+#[tauri::command]
 pub async fn browse_messages(
     state: State<'_, AppState>,
     connection_id: String,
