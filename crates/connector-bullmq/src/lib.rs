@@ -624,22 +624,65 @@ impl Browser for BullMqConnector {
         source: &ResourceId,
         query: BrowseQuery,
     ) -> connector_sdk::Result<MessagePage> {
+        let q = source.as_str();
         let limit = PageRequest::bounded(query.page.limit, 100);
-        let mut cmd = redis::cmd("LRANGE");
-        cmd.arg(self.key(source.as_str(), "wait"))
-            .arg(0)
-            .arg((limit as isize) - 1);
-        let val = self.core.query_value(&cmd).await?;
         let mut items = Vec::new();
-        if let Value::Array(ids) = val {
-            for id_v in ids {
-                if let Some(id) = value_to_string(&id_v) {
-                    if let Some(m) = self.fetch_job(source.as_str(), &id).await {
-                        items.push(m);
+        let mut seen = BTreeSet::new();
+
+        let list_sources = [("wait", "waiting"), ("paused", "paused"), ("active", "active")];
+        for (suffix, state_label) in list_sources {
+            if items.len() >= limit {
+                break;
+            }
+            let remaining = (limit - items.len()) as isize;
+            let mut cmd = redis::cmd("LRANGE");
+            cmd.arg(self.key(q, suffix)).arg(0).arg(remaining - 1);
+            if let Ok(Value::Array(ids)) = self.core.query_value(&cmd).await {
+                for id_v in ids {
+                    if let Some(id) = value_to_string(&id_v) {
+                        if seen.insert(id.clone()) {
+                            if let Some(mut m) = self.fetch_job(q, &id).await {
+                                m.headers.push(Header {
+                                    key: "state".into(),
+                                    value: state_label.as_bytes().to_vec(),
+                                });
+                                items.push(m);
+                            }
+                        }
                     }
                 }
             }
         }
+
+        let zset_sources = [
+            ("prioritized", "prioritized", "ZRANGE"),
+            ("delayed", "delayed", "ZRANGE"),
+            ("completed", "completed", "ZREVRANGE"),
+        ];
+        for (suffix, state_label, op) in zset_sources {
+            if items.len() >= limit {
+                break;
+            }
+            let remaining = (limit - items.len()) as isize;
+            let mut cmd = redis::cmd(op);
+            cmd.arg(self.key(q, suffix)).arg(0).arg(remaining - 1);
+            if let Ok(Value::Array(ids)) = self.core.query_value(&cmd).await {
+                for id_v in ids {
+                    if let Some(id) = value_to_string(&id_v) {
+                        if seen.insert(id.clone()) {
+                            if let Some(mut m) = self.fetch_job(q, &id).await {
+                                m.headers.push(Header {
+                                    key: "state".into(),
+                                    value: state_label.as_bytes().to_vec(),
+                                });
+                                items.push(m);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
         Ok(Page {
             items,
             next_cursor: None,

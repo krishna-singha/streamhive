@@ -180,6 +180,14 @@ export function MessagesTab({ session }: { session: ConnectedSessionInfo }) {
             {rowVirtualizer.getVirtualItems().map((vRow) => {
               const msg = messages[vRow.index];
               const preview = bytesToUtf8(msg.payload.slice(0, 160));
+              const stateHdr = msg.headers.find((h) => h.key === "state");
+              const stateTag = stateHdr ? bytesToUtf8(stateHdr.value) : null;
+              const stateClass =
+                stateTag === "completed"
+                  ? "badge badge-green"
+                  : stateTag === "waiting" || stateTag === "delayed" || stateTag === "paused"
+                    ? "badge badge-amber"
+                    : "badge";
               return (
                 <div
                   key={vRow.index}
@@ -200,7 +208,17 @@ export function MessagesTab({ session }: { session: ConnectedSessionInfo }) {
                   <span className="mono truncate" style={{ color: "var(--accent)" }}>
                     {msg.key ? bytesToUtf8(msg.key) : "—"}
                   </span>
-                  <span className="mono truncate">{preview}</span>
+                  <span
+                    className="mono truncate"
+                    style={{ display: "inline-flex", alignItems: "center", gap: 6, minWidth: 0 }}
+                  >
+                    {stateTag && (
+                      <span className={stateClass} style={{ fontSize: 10, flexShrink: 0 }}>
+                        {stateTag}
+                      </span>
+                    )}
+                    <span className="truncate">{preview}</span>
+                  </span>
                 </div>
               );
             })}
