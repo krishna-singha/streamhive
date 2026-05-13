@@ -127,9 +127,12 @@ impl Connector for RedisStreamsConnector {
 
         let mut total_entries: i64 = 0;
         let mut total_groups: usize = 0;
+        let mut total_consumers: i64 = 0;
         let mut total_pending: i64 = 0;
+        let mut total_lag: i64 = 0;
         let mut rows = Vec::new();
         let mut row_ids = Vec::new();
+        let mut group_rows = Vec::new();
         for s in &streams {
             let mut cmd = redis::cmd("XLEN");
             cmd.arg(s.id.as_str());
@@ -138,19 +141,35 @@ impl Connector for RedisStreamsConnector {
                 _ => 0,
             };
             let groups = self.xinfo_groups(s.id.as_str()).await;
+            let consumers: i64 = groups.iter().map(|g| g.consumers).sum();
             let pending: i64 = groups.iter().map(|g| g.pending).sum();
+            let lag: i64 = groups.iter().filter_map(|g| g.lag).sum();
             total_entries += len;
             total_groups += groups.len();
+            total_consumers += consumers;
             total_pending += pending;
+            total_lag += lag;
             let dlq = dlq_map.get(&s.name).cloned().unwrap_or_else(|| "—".into());
             row_ids.push(Some(s.id.as_str().to_string()));
             rows.push(vec![
                 s.name.clone(),
                 len.to_string(),
                 groups.len().to_string(),
+                consumers.to_string(),
                 pending.to_string(),
+                lag.to_string(),
                 dlq,
             ]);
+            for g in groups {
+                group_rows.push(vec![
+                    s.name.clone(),
+                    g.name,
+                    g.consumers.to_string(),
+                    g.pending.to_string(),
+                    g.lag.map(|l| l.to_string()).unwrap_or_else(|| "—".into()),
+                    g.last_delivered_id,
+                ]);
+            }
         }
 
         let extra = vec![
@@ -170,28 +189,55 @@ impl Connector for RedisStreamsConnector {
                 tone: None,
             },
             OverviewStat {
+                label: "Consumers".into(),
+                value: total_consumers.to_string(),
+                tone: None,
+            },
+            OverviewStat {
                 label: "Pending (PEL)".into(),
                 value: total_pending.to_string(),
                 tone: Some(if total_pending > 0 { "warn" } else { "ok" }.into()),
             },
+            OverviewStat {
+                label: "Total Lag".into(),
+                value: total_lag.to_string(),
+                tone: Some(if total_lag > 0 { "warn" } else { "ok" }.into()),
+            },
         ];
-        let tables = if rows.is_empty() {
-            vec![]
-        } else {
-            vec![OverviewTable {
+        let mut tables = Vec::new();
+        if !rows.is_empty() {
+            tables.push(OverviewTable {
                 title: "Streams".into(),
                 columns: vec![
                     "Stream".into(),
                     "Length".into(),
                     "Groups".into(),
+                    "Consumers".into(),
                     "Pending".into(),
+                    "Lag".into(),
                     "Mapped DLQ".into(),
                 ],
                 rows,
                 row_resource_ids: row_ids,
                 row_highlights: vec![],
-            }]
-        };
+            });
+        }
+        if !group_rows.is_empty() {
+            tables.push(OverviewTable {
+                title: "Consumer Groups".into(),
+                columns: vec![
+                    "Stream".into(),
+                    "Group".into(),
+                    "Consumers".into(),
+                    "Pending".into(),
+                    "Lag".into(),
+                    "Last Delivered ID".into(),
+                ],
+                rows: group_rows,
+                row_resource_ids: vec![],
+                row_highlights: vec![],
+            });
+        }
         self.core.info_overview(extra, tables, vec![]).await
     }
 
