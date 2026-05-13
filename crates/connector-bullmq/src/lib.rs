@@ -220,7 +220,7 @@ impl Connector for BullMqConnector {
     }
 
     async fn overview(&self) -> connector_sdk::Result<connector_sdk::OverviewData> {
-        use connector_sdk::{AttentionItem, OverviewStat, OverviewTable};
+        use connector_sdk::{OverviewStat, OverviewTable};
         let queues = self
             .list_resources(None, PageRequest { limit: 100, cursor: None })
             .await?
@@ -238,7 +238,7 @@ impl Connector for BullMqConnector {
         let mut rows = Vec::new();
         let mut row_ids = Vec::new();
         let mut row_hl = Vec::new();
-        let mut attention = Vec::new();
+        let attention = Vec::new();
 
         for q in &queues {
             let st = self.queue_stats(&q.name).await;
@@ -253,16 +253,6 @@ impl Connector for BullMqConnector {
             total_repeat += st.repeat;
             if st.is_paused {
                 paused_queues += 1;
-            }
-
-            if st.failed > 0 && attention.len() < 5 {
-                attention.push(AttentionItem {
-                    resource_id: Some(q.name.clone()),
-                    title: format!("BullMQ Queue '{}'", q.name),
-                    detail: format!("{} failed job(s), {} waiting", st.failed, st.wait),
-                    severity: "error".into(),
-                    target_tab: Some("failures".into()),
-                });
             }
             row_ids.push(Some(q.name.clone()));
             row_hl.push(if st.failed > 0 {
