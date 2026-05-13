@@ -54,6 +54,11 @@ function formatResourceMetadata(r: Resource): string {
     ];
     return parts.join(" · ");
   }
+  if (r.kind === "stream" && m.length != null) {
+    const parts = [`${m.length} entries`];
+    if (m.groups != null) parts.push(`${m.groups} groups`);
+    return parts.join(" · ");
+  }
   return Object.keys(m).length > 0 ? JSON.stringify(m) : "—";
 }
 
@@ -333,6 +338,26 @@ export function ResourcesTab({ session }: { session: ConnectedSessionInfo }) {
                     value: details.attributes.durable ? "yes" : "no",
                   });
                 }
+                if (details.attributes?.length != null) {
+                  statCards.push({
+                    label: "Entries",
+                    value: String(details.attributes.length),
+                  });
+                }
+                if (details.attributes?.groups != null) {
+                  statCards.push({
+                    label: "Consumer Groups",
+                    value: String(details.attributes.groups),
+                  });
+                }
+                if (details.attributes?.pending != null) {
+                  const p = Number(details.attributes.pending);
+                  statCards.push({
+                    label: "Pending (PEL)",
+                    value: String(p),
+                    color: p > 0 ? "#fcd34d" : "#86efac",
+                  });
+                }
                 if (details.attributes?.status != null) {
                   const st = String(details.attributes.status);
                   statCards.push({
@@ -454,6 +479,9 @@ export function ResourcesTab({ session }: { session: ConnectedSessionInfo }) {
                   "failed",
                   "completed",
                   "repeatable",
+                  "length",
+                  "groups",
+                  "pending",
                 ]);
                 const extraAttrs = Object.fromEntries(
                   Object.entries(details.attributes).filter(([k]) => !cardKeys.has(k))

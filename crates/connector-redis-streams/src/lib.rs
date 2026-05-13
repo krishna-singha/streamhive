@@ -1,14 +1,16 @@
 use async_trait::async_trait;
 use connector_sdk::{
     BrowseCapability, BrowseMode, BrowseQuery, BrowseStart, Browser, CapabilitySet,
-    CompiledTailFilter, ConfigSchema, ConnectionInfo, Connector, ConnectorConfig, ConnectorError,
-    ConnectorErrorKind, ConnectorFactory, ConnectorMetadata, CreateResource, FailedItem,
-    FailedPage, FailureMapping, FailureStore, FailureStoreInfo, FilterCapability, Header,
-    ItemOutcome, ItemResult, Message, MessagePage, MessagePosition, MessageRef, NewMessage, Page,
-    PageRequest, PublishResult, Publisher, Resource, ResourceCreate, ResourceDelete,
-    ResourceDetails, ResourceDiscovery, ResourceId, ResourceKind, ResourcePage, ResourcePurge,
-    RetryOptions, Secrets, StartPoint, StartPointKind, TailCapability, TailEvent, TailHandle,
-    TailMode, TailOptions, Tailer, Topology, TopologyProvider,
+    CompiledTailFilter, ConfigEntry, ConfigSchema, ConnectionInfo, Connector, ConnectorConfig,
+    ConnectorError, ConnectorErrorKind, ConnectorFactory, ConnectorMetadata, ConsumerGroupDetails,
+    ConsumerGroupMember, ConsumerGroupPartitionOffset, ConsumerGroupSummary, CreateResource,
+    FailedItem, FailedPage, FailureMapping, FailureStore, FailureStoreInfo, FilterCapability,
+    Header, ItemOutcome, ItemResult, Message, MessagePage, MessagePosition, MessageRef,
+    NewMessage, OffsetResetTarget, Page, PageRequest, PublishResult, Publisher, ResetOffsetsRequest,
+    Resource, ResourceCreate, ResourceDelete, ResourceDetails, ResourceDiscovery, ResourceId,
+    ResourceKind, ResourcePage, ResourcePurge, RetryOptions, Secrets, StartPoint, StartPointKind,
+    TailCapability, TailEvent, TailHandle, TailMode, TailOptions, Tailer, Topology,
+    TopologyProvider,
 };
 use redis::Value;
 use redis_core::{value_to_string, RedisConfig, RedisCore};
@@ -124,6 +126,8 @@ impl Connector for RedisStreamsConnector {
             .collect();
 
         let mut total_entries: i64 = 0;
+        let mut total_groups: usize = 0;
+        let mut total_pending: i64 = 0;
         let mut rows = Vec::new();
         let mut row_ids = Vec::new();
         for s in &streams {
@@ -133,10 +137,20 @@ impl Connector for RedisStreamsConnector {
                 Ok(Value::Int(i)) => i,
                 _ => 0,
             };
+            let groups = self.xinfo_groups(s.id.as_str()).await;
+            let pending: i64 = groups.iter().map(|g| g.pending).sum();
             total_entries += len;
+            total_groups += groups.len();
+            total_pending += pending;
             let dlq = dlq_map.get(&s.name).cloned().unwrap_or_else(|| "—".into());
             row_ids.push(Some(s.id.as_str().to_string()));
-            rows.push(vec![s.name.clone(), len.to_string(), dlq]);
+            rows.push(vec![
+                s.name.clone(),
+                len.to_string(),
+                groups.len().to_string(),
+                pending.to_string(),
+                dlq,
+            ]);
         }
 
         let extra = vec![
@@ -150,13 +164,29 @@ impl Connector for RedisStreamsConnector {
                 value: total_entries.to_string(),
                 tone: None,
             },
+            OverviewStat {
+                label: "Consumer Groups".into(),
+                value: total_groups.to_string(),
+                tone: None,
+            },
+            OverviewStat {
+                label: "Pending (PEL)".into(),
+                value: total_pending.to_string(),
+                tone: Some(if total_pending > 0 { "warn" } else { "ok" }.into()),
+            },
         ];
         let tables = if rows.is_empty() {
             vec![]
         } else {
             vec![OverviewTable {
                 title: "Streams".into(),
-                columns: vec!["Stream".into(), "Length".into(), "Mapped DLQ".into()],
+                columns: vec![
+                    "Stream".into(),
+                    "Length".into(),
+                    "Groups".into(),
+                    "Pending".into(),
+                    "Mapped DLQ".into(),
+                ],
                 rows,
                 row_resource_ids: row_ids,
                 row_highlights: vec![],
@@ -166,6 +196,101 @@ impl Connector for RedisStreamsConnector {
     }
 
     async fn disconnect(&self) -> connector_sdk::Result<()> {
+        Ok(())
+    }
+
+    async fn list_consumer_groups(&self) -> connector_sdk::Result<Vec<ConsumerGroupSummary>> {
+        let streams = self
+            .list_resources(None, PageRequest { limit: 200, cursor: None })
+            .await?
+            .items;
+        let mut out = Vec::new();
+        for s in streams {
+            for g in self.xinfo_groups(s.id.as_str()).await {
+                out.push(ConsumerGroupSummary {
+                    id: format!("{}::{}", s.name, g.name),
+                    state: if g.consumers > 0 {
+                        "Active".into()
+                    } else {
+                        "Empty".into()
+                    },
+                    protocol_type: format!("pending: {}, lag: {}", g.pending, g.lag.unwrap_or(0)),
+                    members: g.consumers as usize,
+                });
+            }
+        }
+        Ok(out)
+    }
+
+    async fn describe_consumer_group(
+        &self,
+        group_id: &str,
+    ) -> connector_sdk::Result<ConsumerGroupDetails> {
+        let (stream, group) = split_stream_group(group_id)?;
+        let groups = self.xinfo_groups(stream).await;
+        let g = groups
+            .into_iter()
+            .find(|g| g.name == group)
+            .ok_or_else(|| {
+                ConnectorError::new(
+                    ConnectorErrorKind::NotFound,
+                    format!("Consumer group '{group}' not found on stream '{stream}'"),
+                )
+            })?;
+
+        let consumers = self.xinfo_consumers(stream, group).await;
+        let members = consumers
+            .into_iter()
+            .map(|c| ConsumerGroupMember {
+                member_id: c.name,
+                client_id: format!("pending={}", c.pending),
+                client_host: format!("idle={}ms", c.idle_ms),
+                assignments: vec![stream.to_string()],
+            })
+            .collect();
+
+        let offsets = vec![ConsumerGroupPartitionOffset {
+            topic: stream.to_string(),
+            partition: 0,
+            committed_offset: Some(g.entries_read),
+            earliest_offset: 0,
+            latest_offset: g.entries_read + g.lag.unwrap_or(0),
+            lag: g.lag,
+        }];
+
+        Ok(ConsumerGroupDetails {
+            id: group_id.to_string(),
+            state: if g.consumers > 0 { "Active".into() } else { "Empty".into() },
+            protocol_type: format!("last-delivered-id: {}", g.last_delivered_id),
+            protocol: "redis-stream-group".into(),
+            members,
+            offsets,
+        })
+    }
+
+    async fn delete_consumer_group(&self, group_id: &str) -> connector_sdk::Result<()> {
+        let (stream, group) = split_stream_group(group_id)?;
+        let mut cmd = redis::cmd("XGROUP");
+        cmd.arg("DESTROY").arg(stream).arg(group);
+        self.core.query_value(&cmd).await?;
+        Ok(())
+    }
+
+    async fn reset_consumer_group_offsets(
+        &self,
+        group_id: &str,
+        request: ResetOffsetsRequest,
+    ) -> connector_sdk::Result<()> {
+        let (stream, group) = split_stream_group(group_id)?;
+        let id_arg = match request.target {
+            OffsetResetTarget::Earliest => "0-0".to_string(),
+            OffsetResetTarget::Latest => "$".to_string(),
+            OffsetResetTarget::Offset { offset } => format!("{offset}-0"),
+            OffsetResetTarget::Timestamp { timestamp_ms } => format!("{timestamp_ms}-0"),
+        };
+        let mut cmd = redis::cmd("XGROUP");
+        cmd.arg("SETID").arg(stream).arg(group).arg(&id_arg);
+        self.core.query_value(&cmd).await?;
         Ok(())
     }
 
@@ -216,12 +341,22 @@ impl ResourceDiscovery for RedisStreamsConnector {
             cmd.arg(&k);
             if let Ok(val) = self.core.query_value(&cmd).await {
                 if value_to_string(&val).as_deref() == Some("stream") {
+                    let mut xlen = redis::cmd("XLEN");
+                    xlen.arg(&k);
+                    let len = match self.core.query_value(&xlen).await {
+                        Ok(Value::Int(i)) => i,
+                        _ => 0,
+                    };
+                    let groups = self.xinfo_groups(&k).await.len();
                     streams.push(Resource {
                         id: ResourceId::new(&k),
                         kind: ResourceKind::Stream,
                         name: k,
                         parent: None,
-                        metadata: BTreeMap::new(),
+                        metadata: BTreeMap::from([
+                            ("length".into(), serde_json::json!(len)),
+                            ("groups".into(), serde_json::json!(groups)),
+                        ]),
                     });
                 }
             }
@@ -239,24 +374,70 @@ impl ResourceDiscovery for RedisStreamsConnector {
     }
 
     async fn describe(&self, id: &ResourceId) -> connector_sdk::Result<ResourceDetails> {
+        let stream = id.as_str();
         let mut cmd = redis::cmd("XLEN");
-        cmd.arg(id.as_str());
+        cmd.arg(stream);
         let len_val = self.core.query_value(&cmd).await?;
         let len = match len_val {
             Value::Int(i) => i,
             _ => 0,
         };
+        let groups = self.xinfo_groups(stream).await;
+        let pending: i64 = groups.iter().map(|g| g.pending).sum();
+        let mut configs = vec![
+            ConfigEntry {
+                name: "length".into(),
+                value: Some(len.to_string()),
+                source: "stream".into(),
+                is_read_only: true,
+                is_sensitive: false,
+            },
+            ConfigEntry {
+                name: "consumer_groups".into(),
+                value: Some(groups.len().to_string()),
+                source: "stream".into(),
+                is_read_only: true,
+                is_sensitive: false,
+            },
+        ];
+        let mut xinfo = redis::cmd("XINFO");
+        xinfo.arg("STREAM").arg(stream);
+        if let Ok(Value::Array(items)) = self.core.query_value(&xinfo).await {
+            for pair in items.chunks_exact(2) {
+                if let Some(k) = value_to_string(&pair[0]) {
+                    if matches!(
+                        k.as_str(),
+                        "last-generated-id" | "max-deleted-entry-id" | "entries-added" | "radix-tree-keys" | "radix-tree-nodes"
+                    ) {
+                        configs.push(ConfigEntry {
+                            name: k,
+                            value: value_to_string(&pair[1]),
+                            source: "xinfo".into(),
+                            is_read_only: true,
+                            is_sensitive: false,
+                        });
+                    }
+                }
+            }
+        }
         Ok(ResourceDetails {
             resource: Resource {
                 id: id.clone(),
                 kind: ResourceKind::Stream,
-                name: id.as_str().to_string(),
+                name: stream.to_string(),
                 parent: None,
-                metadata: BTreeMap::from([("length".into(), serde_json::json!(len))]),
+                metadata: BTreeMap::from([
+                    ("length".into(), serde_json::json!(len)),
+                    ("groups".into(), serde_json::json!(groups.len())),
+                ]),
             },
-            attributes: BTreeMap::from([("length".into(), serde_json::json!(len))]),
+            attributes: BTreeMap::from([
+                ("length".into(), serde_json::json!(len)),
+                ("groups".into(), serde_json::json!(groups.len())),
+                ("pending".into(), serde_json::json!(pending)),
+            ]),
             children: vec![],
-            configs: vec![],
+            configs,
         })
     }
 }
@@ -373,6 +554,17 @@ impl Browser for RedisStreamsConnector {
             None
         };
         Ok(Page { items, next_cursor })
+    }
+
+    async fn delete_message(
+        &self,
+        source: &ResourceId,
+        message_id: &str,
+    ) -> connector_sdk::Result<()> {
+        let mut cmd = redis::cmd("XDEL");
+        cmd.arg(source.as_str()).arg(message_id);
+        self.core.query_value(&cmd).await?;
+        Ok(())
     }
 }
 
@@ -584,6 +776,107 @@ impl FailureStore for RedisStreamsConnector {
 impl TopologyProvider for RedisStreamsConnector {
     async fn topology(&self) -> connector_sdk::Result<Topology> {
         self.core.discover_topology().await
+    }
+}
+
+struct StreamGroupInfo {
+    name: String,
+    consumers: i64,
+    pending: i64,
+    last_delivered_id: String,
+    entries_read: i64,
+    lag: Option<i64>,
+}
+
+struct StreamConsumerInfo {
+    name: String,
+    pending: i64,
+    idle_ms: i64,
+}
+
+fn split_stream_group(group_id: &str) -> connector_sdk::Result<(&str, &str)> {
+    group_id.split_once("::").ok_or_else(|| {
+        ConnectorError::new(
+            ConnectorErrorKind::InvalidRequest,
+            "Redis Streams group ID must be in '<stream>::<group>' format",
+        )
+    })
+}
+
+fn value_to_i64(v: &Value) -> Option<i64> {
+    match v {
+        Value::Int(i) => Some(*i),
+        other => value_to_string(other).and_then(|s| s.parse().ok()),
+    }
+}
+
+impl RedisStreamsConnector {
+    async fn xinfo_groups(&self, stream: &str) -> Vec<StreamGroupInfo> {
+        let mut cmd = redis::cmd("XINFO");
+        cmd.arg("GROUPS").arg(stream);
+        let Ok(Value::Array(groups)) = self.core.query_value(&cmd).await else {
+            return Vec::new();
+        };
+        let mut out = Vec::new();
+        for g in groups {
+            let Value::Array(kvs) = g else { continue };
+            let mut info = StreamGroupInfo {
+                name: String::new(),
+                consumers: 0,
+                pending: 0,
+                last_delivered_id: "0-0".into(),
+                entries_read: 0,
+                lag: None,
+            };
+            for pair in kvs.chunks_exact(2) {
+                let Some(k) = value_to_string(&pair[0]) else { continue };
+                match k.as_str() {
+                    "name" => info.name = value_to_string(&pair[1]).unwrap_or_default(),
+                    "consumers" => info.consumers = value_to_i64(&pair[1]).unwrap_or(0),
+                    "pending" => info.pending = value_to_i64(&pair[1]).unwrap_or(0),
+                    "last-delivered-id" => {
+                        info.last_delivered_id = value_to_string(&pair[1]).unwrap_or_else(|| "0-0".into())
+                    }
+                    "entries-read" => info.entries_read = value_to_i64(&pair[1]).unwrap_or(0),
+                    "lag" => info.lag = value_to_i64(&pair[1]),
+                    _ => {}
+                }
+            }
+            if !info.name.is_empty() {
+                out.push(info);
+            }
+        }
+        out
+    }
+
+    async fn xinfo_consumers(&self, stream: &str, group: &str) -> Vec<StreamConsumerInfo> {
+        let mut cmd = redis::cmd("XINFO");
+        cmd.arg("CONSUMERS").arg(stream).arg(group);
+        let Ok(Value::Array(consumers)) = self.core.query_value(&cmd).await else {
+            return Vec::new();
+        };
+        let mut out = Vec::new();
+        for c in consumers {
+            let Value::Array(kvs) = c else { continue };
+            let mut info = StreamConsumerInfo {
+                name: String::new(),
+                pending: 0,
+                idle_ms: 0,
+            };
+            for pair in kvs.chunks_exact(2) {
+                let Some(k) = value_to_string(&pair[0]) else { continue };
+                match k.as_str() {
+                    "name" => info.name = value_to_string(&pair[1]).unwrap_or_default(),
+                    "pending" => info.pending = value_to_i64(&pair[1]).unwrap_or(0),
+                    "idle" => info.idle_ms = value_to_i64(&pair[1]).unwrap_or(0),
+                    _ => {}
+                }
+            }
+            if !info.name.is_empty() {
+                out.push(info);
+            }
+        }
+        out
     }
 }
 

@@ -210,7 +210,10 @@ export function MessagesTab({ session }: { session: ConnectedSessionInfo }) {
                     ? "badge badge-amber"
                     : "badge";
               const canDeleteOne =
-                session.metadata.kind === "bullmq" && !session.read_only && !!msg.id;
+                (session.metadata.kind === "bullmq" ||
+                  session.metadata.kind === "redis_streams") &&
+                !session.read_only &&
+                !!msg.id;
               return (
                 <div
                   key={vRow.index}
