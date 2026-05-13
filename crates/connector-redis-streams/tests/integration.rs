@@ -130,6 +130,43 @@ async fn redis_streams_connector_live_suite() {
         .expect("describe");
     assert!(!desc.configs.is_empty());
 
+    // Live Tail (Latest + Publish)
+    let tailer = conn.as_tailer().unwrap();
+    let mut handle = tailer
+        .start(
+            &res.id,
+            connector_sdk::TailOptions {
+                start: connector_sdk::StartPoint::Latest,
+                partition: None,
+                filter: Default::default(),
+            },
+        )
+        .await
+        .expect("start tail");
+    pub_api
+        .publish(
+            &res.id,
+            NewMessage {
+                key: None,
+                headers: vec![],
+                payload: br#"{"live":true}"#.to_vec(),
+                attributes: BTreeMap::new(),
+            },
+        )
+        .await
+        .expect("publish live");
+    let ev = tokio::time::timeout(std::time::Duration::from_secs(3), handle.rx.recv())
+        .await
+        .expect("tail recv timeout")
+        .expect("tail channel closed");
+    match ev {
+        connector_sdk::TailEvent::Messages { messages, .. } => {
+            assert!(!messages.is_empty());
+        }
+        other => panic!("unexpected tail event: {other:?}"),
+    }
+    handle.cancel.cancel();
+
     // Purge & Delete cleanup
     conn.as_resource_purge().unwrap().purge(&res.id).await.expect("purge");
     conn.as_resource_delete().unwrap().delete(&res.id).await.expect("delete");
