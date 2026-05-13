@@ -635,18 +635,30 @@ impl Tailer for RedisStreamsConnector {
         options: TailOptions,
     ) -> connector_sdk::Result<TailHandle> {
         let compiled = CompiledTailFilter::compile(options.filter)?;
+        let stream = source.as_str().to_string();
         let mut last_id = match options.start {
             StartPoint::Earliest => "0-0".to_string(),
             StartPoint::StreamId { value } => value,
             StartPoint::Timestamp { timestamp_ms } => format!("{timestamp_ms}-0"),
-            _ => "$".to_string(),
+            _ => {
+                // Resolve current tail ID once so messages arriving between XREAD
+                // poll cycles are never skipped by repeating "$".
+                let mut rev = redis::cmd("XREVRANGE");
+                rev.arg(&stream).arg("+").arg("-").arg("COUNT").arg(1);
+                match self.core.query_value(&rev).await {
+                    Ok(val) => parse_stream_entries(&val)
+                        .first()
+                        .and_then(|m| m.id.clone())
+                        .unwrap_or_else(|| "0-0".to_string()),
+                    Err(_) => "$".to_string(),
+                }
+            }
         };
 
         let (tx, rx) = mpsc::channel(256);
         let cancel = CancellationToken::new();
         let cancel_clone = cancel.clone();
         let core = self.core.clone();
-        let stream = source.as_str().to_string();
 
         tokio::spawn(async move {
             loop {
