@@ -29,6 +29,7 @@ export function MessagesTab({ session }: { session: ConnectedSessionInfo }) {
   const [messages, setMessages] = useState<Message[]>([]);
   const [nextCursor, setNextCursor] = useState<string | null>(null);
   const [selectedIdx, setSelectedIdx] = useState<number | null>(null);
+  const [bullStatusFilter, setBullStatusFilter] = useState<string>("latest");
   const [confirmClearAll, setConfirmClearAll] = useState(false);
   const [confirmClearCompleted, setConfirmClearCompleted] = useState(false);
   const [startKind, setStartKind] = useState<"earliest" | "latest" | "offset" | "timestamp">("earliest");
@@ -37,9 +38,21 @@ export function MessagesTab({ session }: { session: ConnectedSessionInfo }) {
   const [timestampVal, setTimestampVal] = useState("");
   const [loading, setLoading] = useState(false);
 
+  const getMsgState = (m: Message): string | null => {
+    const h = m.headers.find((hdr) => hdr.key === "state");
+    return h ? bytesToUtf8(h.value) : null;
+  };
+
+  const visibleMessages =
+    session.metadata.kind !== "bullmq" || bullStatusFilter === "latest"
+      ? session.metadata.kind === "bullmq"
+        ? [...messages].sort((a, b) => (b.timestamp ?? 0) - (a.timestamp ?? 0))
+        : messages
+      : messages.filter((m) => getMsgState(m) === bullStatusFilter);
+
   const parentRef = useRef<HTMLDivElement>(null);
   const rowVirtualizer = useVirtualizer({
-    count: messages.length,
+    count: visibleMessages.length,
     getScrollElement: () => parentRef.current,
     estimateSize: () => 32,
     overscan: 12,
@@ -185,9 +198,49 @@ export function MessagesTab({ session }: { session: ConnectedSessionInfo }) {
           </button>
         )}
         <span style={{ marginLeft: "auto", color: "var(--text-muted)", fontSize: 12 }}>
-          {messages.length} loaded
+          {visibleMessages.length} loaded
         </span>
       </div>
+
+      {session.metadata.kind === "bullmq" && (
+        <div
+          className="toolbar"
+          style={{ paddingTop: 4, paddingBottom: 6, borderTop: "none", gap: 6, flexWrap: "wrap" }}
+        >
+          <div className="seg-control" style={{ width: "auto" }}>
+            {[
+              { id: "latest", label: "Latest" },
+              { id: "active", label: "Active" },
+              { id: "waiting", label: "Waiting" },
+              { id: "waiting-children", label: "Waiting Children" },
+              { id: "prioritized", label: "Prioritized" },
+              { id: "completed", label: "Completed" },
+              { id: "failed", label: "Failed" },
+              { id: "delayed", label: "Delayed" },
+              { id: "paused", label: "Paused" },
+            ].map((tab) => {
+              const count =
+                tab.id === "latest"
+                  ? messages.length
+                  : messages.filter((m) => getMsgState(m) === tab.id).length;
+              return (
+                <button
+                  key={tab.id}
+                  type="button"
+                  className={`seg-btn ${bullStatusFilter === tab.id ? "active" : ""}`}
+                  onClick={() => {
+                    setBullStatusFilter(tab.id);
+                    setSelectedIdx(null);
+                  }}
+                >
+                  {tab.label}
+                  {count > 0 ? ` (${count})` : ""}
+                </button>
+              );
+            })}
+          </div>
+        </div>
+      )}
 
       <div className="split-pane">
         <div ref={parentRef} className="table-wrap">
@@ -199,16 +252,20 @@ export function MessagesTab({ session }: { session: ConnectedSessionInfo }) {
           </div>
           <div style={{ height: rowVirtualizer.getTotalSize(), position: "relative" }}>
             {rowVirtualizer.getVirtualItems().map((vRow) => {
-              const msg = messages[vRow.index];
+              const msg = visibleMessages[vRow.index];
               const preview = bytesToUtf8(msg.payload.slice(0, 160));
-              const stateHdr = msg.headers.find((h) => h.key === "state");
-              const stateTag = stateHdr ? bytesToUtf8(stateHdr.value) : null;
+              const stateTag = getMsgState(msg);
               const stateClass =
                 stateTag === "completed"
                   ? "badge badge-green"
-                  : stateTag === "waiting" || stateTag === "delayed" || stateTag === "paused"
-                    ? "badge badge-amber"
-                    : "badge";
+                  : stateTag === "failed"
+                    ? "badge badge-red"
+                    : stateTag === "waiting" ||
+                        stateTag === "delayed" ||
+                        stateTag === "paused" ||
+                        stateTag === "waiting-children"
+                      ? "badge badge-amber"
+                      : "badge";
               const canDeleteOne =
                 (session.metadata.kind === "bullmq" ||
                   session.metadata.kind === "redis_streams") &&
@@ -260,7 +317,7 @@ export function MessagesTab({ session }: { session: ConnectedSessionInfo }) {
                               effectiveResourceId,
                               msg.id
                             );
-                            setMessages((prev) => prev.filter((_, idx) => idx !== vRow.index));
+                            setMessages((prev) => prev.filter((m) => m.id !== msg.id));
                             if (selectedIdx === vRow.index) setSelectedIdx(null);
                             setStatus(`Deleted job '${msg.id}'`);
                           } catch (err) {
@@ -277,7 +334,9 @@ export function MessagesTab({ session }: { session: ConnectedSessionInfo }) {
             })}
           </div>
         </div>
-        <PayloadInspector message={selectedIdx !== null ? messages[selectedIdx] ?? null : null} />
+        <PayloadInspector
+          message={selectedIdx !== null ? visibleMessages[selectedIdx] ?? null : null}
+        />
       </div>
 
       {confirmClearCompleted && (

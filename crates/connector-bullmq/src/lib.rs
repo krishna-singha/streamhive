@@ -645,9 +645,11 @@ impl Browser for BullMqConnector {
         }
 
         let zset_sources = [
+            ("waiting-children", "waiting-children", "ZRANGE"),
             ("prioritized", "prioritized", "ZRANGE"),
             ("delayed", "delayed", "ZRANGE"),
             ("completed", "completed", "ZREVRANGE"),
+            ("failed", "failed", "ZREVRANGE"),
         ];
         for (suffix, state_label, op) in zset_sources {
             if items.len() >= limit {
