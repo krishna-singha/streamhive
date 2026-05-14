@@ -564,16 +564,6 @@ impl Publisher for NatsConnector {
         target: &ResourceId,
         message: NewMessage,
     ) -> connector_sdk::Result<PublishResult> {
-        let subject = if let Some(stream_name) = target.as_str().strip_prefix("stream:") {
-            if let Some(k) = message.key.as_deref() {
-                String::from_utf8_lossy(k).to_string()
-            } else {
-                format!("{stream_name}.default")
-            }
-        } else {
-            target.as_str().to_string()
-        };
-
         let mut hdrs = async_nats::HeaderMap::new();
         for h in &message.headers {
             hdrs.insert(
@@ -582,20 +572,45 @@ impl Publisher for NatsConnector {
             );
         }
 
-        let ack = self
-            .js
-            .publish_with_headers(subject.clone(), hdrs, bytes::Bytes::from(message.payload))
+        if let Some(stream_name) = target.as_str().strip_prefix("stream:") {
+            let subject = if let Some(k) = message.key.as_deref() {
+                String::from_utf8_lossy(k).to_string()
+            } else {
+                format!("{stream_name}.default")
+            };
+            let ack = self
+                .js
+                .publish_with_headers(subject, hdrs, bytes::Bytes::from(message.payload))
+                .await
+                .map_err(|e| ConnectorError::new(ConnectorErrorKind::Broker, e.to_string()))?;
+            let res = ack
+                .await
+                .map_err(|e| ConnectorError::new(ConnectorErrorKind::Broker, e.to_string()))?;
+
+            return Ok(PublishResult {
+                id: Some(res.sequence.to_string()),
+                position: Some(MessagePosition::JetStream {
+                    sequence: res.sequence,
+                }),
+                metadata: BTreeMap::new(),
+            });
+        }
+
+        // Core NATS subject publish (works with or without a backing JetStream stream)
+        let subject = target
+            .as_str()
+            .strip_prefix("subject:")
+            .unwrap_or(target.as_str())
+            .to_string();
+        self.client
+            .publish_with_headers(subject, hdrs, bytes::Bytes::from(message.payload))
             .await
             .map_err(|e| ConnectorError::new(ConnectorErrorKind::Broker, e.to_string()))?;
-        let res = ack
-            .await
-            .map_err(|e| ConnectorError::new(ConnectorErrorKind::Broker, e.to_string()))?;
+        let _ = self.client.flush().await;
 
         Ok(PublishResult {
-            id: Some(res.sequence.to_string()),
-            position: Some(MessagePosition::JetStream {
-                sequence: res.sequence,
-            }),
+            id: None,
+            position: None,
             metadata: BTreeMap::new(),
         })
     }
