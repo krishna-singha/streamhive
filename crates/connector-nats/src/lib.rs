@@ -7,7 +7,8 @@ use async_trait::async_trait;
 use connector_sdk::{
     BrowseCapability, BrowseMode, BrowseQuery, BrowseStart, Browser, CapabilitySet,
     CompiledTailFilter, ConfigField, ConfigSchema, ConnectionInfo, Connector, ConnectorConfig,
-    ConnectorError, ConnectorErrorKind, ConnectorFactory, ConnectorMetadata, CreateResource,
+    ConnectorError, ConnectorErrorKind, ConnectorFactory, ConnectorMetadata, ConsumerGroupDetails,
+    ConsumerGroupMember, ConsumerGroupPartitionOffset, ConsumerGroupSummary, CreateResource,
     FailedItem, FailedPage, FailureMapping, FailureStore, FailureStoreInfo, FieldKind,
     FilterCapability, Header, Health, ItemOutcome, ItemResult, Message, MessagePage,
     MessagePosition, MessageRef, NewMessage, NodeRole, Page, PageRequest, PublishResult,
@@ -162,7 +163,7 @@ impl Connector for NatsConnector {
                 },
             }),
             delivery_control: false,
-            consumer_groups: false,
+            consumer_groups: true,
             failure_store: !self.failure_mappings.is_empty(),
             topology: true,
             jobs: false,
@@ -296,6 +297,108 @@ impl Connector for NatsConnector {
 
     async fn disconnect(&self) -> connector_sdk::Result<()> {
         let _ = self.client.flush().await;
+        Ok(())
+    }
+
+    async fn list_consumer_groups(&self) -> connector_sdk::Result<Vec<ConsumerGroupSummary>> {
+        let mut names = self.js.stream_names();
+        let mut out = Vec::new();
+        while let Some(Ok(stream_name)) = names.next().await {
+            if let Ok(stream) = self.js.get_stream(&stream_name).await {
+                let mut consumers = stream.consumers();
+                while let Some(Ok(c)) = consumers.next().await {
+                    out.push(ConsumerGroupSummary {
+                        id: format!("{stream_name}::{}", c.name),
+                        state: if c.num_waiting > 0 || c.num_ack_pending > 0 {
+                            "Active".into()
+                        } else {
+                            "Idle".into()
+                        },
+                        protocol_type: format!("pending: {}, ack_pending: {}", c.num_pending, c.num_ack_pending),
+                        members: c.num_waiting,
+                    });
+                }
+            }
+        }
+        Ok(out)
+    }
+
+    async fn describe_consumer_group(
+        &self,
+        group_id: &str,
+    ) -> connector_sdk::Result<ConsumerGroupDetails> {
+        let (stream_name, consumer_name) = group_id.split_once("::").ok_or_else(|| {
+            ConnectorError::new(
+                ConnectorErrorKind::InvalidRequest,
+                "NATS JetStream consumer ID must be '<stream>::<consumer>'",
+            )
+        })?;
+        let stream = self
+            .js
+            .get_stream(stream_name)
+            .await
+            .map_err(|e| ConnectorError::new(ConnectorErrorKind::NotFound, e.to_string()))?;
+        let mut consumer = stream
+            .get_consumer::<pull::Config>(consumer_name)
+            .await
+            .map_err(|e| ConnectorError::new(ConnectorErrorKind::NotFound, e.to_string()))?;
+        let info = consumer
+            .info()
+            .await
+            .map_err(|e| ConnectorError::new(ConnectorErrorKind::Broker, e.to_string()))?;
+
+        let members = if info.num_waiting > 0 {
+            vec![ConsumerGroupMember {
+                member_id: consumer_name.to_string(),
+                client_id: format!("waiting={}, ack_pending={}", info.num_waiting, info.num_ack_pending),
+                client_host: format!("redelivered={}", info.num_redelivered),
+                assignments: vec![stream_name.to_string()],
+            }]
+        } else {
+            vec![]
+        };
+
+        let ack_seq = info.ack_floor.stream_sequence as i64;
+        let pending = info.num_pending as i64;
+        let offsets = vec![ConsumerGroupPartitionOffset {
+            topic: stream_name.to_string(),
+            partition: 0,
+            committed_offset: Some(ack_seq),
+            earliest_offset: 0,
+            latest_offset: ack_seq + pending,
+            lag: Some(pending),
+        }];
+
+        Ok(ConsumerGroupDetails {
+            id: group_id.to_string(),
+            state: if info.num_waiting > 0 || info.num_ack_pending > 0 {
+                "Active".into()
+            } else {
+                "Idle".into()
+            },
+            protocol_type: format!("{:?}", info.config.deliver_policy),
+            protocol: "jetstream-consumer".into(),
+            members,
+            offsets,
+        })
+    }
+
+    async fn delete_consumer_group(&self, group_id: &str) -> connector_sdk::Result<()> {
+        let (stream_name, consumer_name) = group_id.split_once("::").ok_or_else(|| {
+            ConnectorError::new(
+                ConnectorErrorKind::InvalidRequest,
+                "NATS JetStream consumer ID must be '<stream>::<consumer>'",
+            )
+        })?;
+        let stream = self
+            .js
+            .get_stream(stream_name)
+            .await
+            .map_err(|e| ConnectorError::new(ConnectorErrorKind::NotFound, e.to_string()))?;
+        stream
+            .delete_consumer(consumer_name)
+            .await
+            .map_err(|e| ConnectorError::new(ConnectorErrorKind::Broker, e.to_string()))?;
         Ok(())
     }
 
@@ -563,6 +666,30 @@ impl Browser for NatsConnector {
             None
         };
         Ok(Page { items, next_cursor })
+    }
+
+    async fn delete_message(
+        &self,
+        source: &ResourceId,
+        message_id: &str,
+    ) -> connector_sdk::Result<()> {
+        let name = source.as_str().strip_prefix("stream:").unwrap_or(source.as_str());
+        let seq: u64 = message_id.parse().map_err(|_| {
+            ConnectorError::new(
+                ConnectorErrorKind::InvalidRequest,
+                format!("Invalid JetStream sequence '{message_id}'"),
+            )
+        })?;
+        let stream = self
+            .js
+            .get_stream(name)
+            .await
+            .map_err(|e| ConnectorError::new(ConnectorErrorKind::NotFound, e.to_string()))?;
+        stream
+            .delete_message(seq)
+            .await
+            .map_err(|e| ConnectorError::new(ConnectorErrorKind::Broker, e.to_string()))?;
+        Ok(())
     }
 }
 

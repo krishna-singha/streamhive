@@ -268,7 +268,8 @@ export function MessagesTab({ session }: { session: ConnectedSessionInfo }) {
                       : "badge";
               const canDeleteOne =
                 (session.metadata.kind === "bullmq" ||
-                  session.metadata.kind === "redis_streams") &&
+                  session.metadata.kind === "redis_streams" ||
+                  session.metadata.kind === "nats") &&
                 !session.read_only &&
                 !!msg.id;
               return (
