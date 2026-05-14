@@ -307,8 +307,8 @@ impl Connector for RedisStreamsConnector {
         Ok(ConsumerGroupDetails {
             id: group_id.to_string(),
             state: if g.consumers > 0 { "Active".into() } else { "Empty".into() },
-            protocol_type: format!("last-delivered-id: {}", g.last_delivered_id),
-            protocol: "redis-stream-group".into(),
+            protocol_type: g.last_delivered_id,
+            protocol: String::new(),
             members,
             offsets,
         })

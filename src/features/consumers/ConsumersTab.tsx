@@ -132,7 +132,10 @@ export function ConsumersTab({ session }: { session: ConnectedSessionInfo }) {
           {details && (
             <span
               className={`badge ${
-                details.state.toLowerCase() === "stable" ? "badge-green" : ""
+                details.state.toLowerCase() === "stable" ||
+                details.state.toLowerCase() === "active"
+                  ? "badge-green"
+                  : ""
               }`}
             >
               {details.state || "—"}
@@ -168,7 +171,9 @@ export function ConsumersTab({ session }: { session: ConnectedSessionInfo }) {
                   </div>
                 </div>
                 <div className="card" style={{ padding: "10px 12px" }}>
-                  <div style={{ fontSize: 11, color: "var(--text-muted)" }}>Protocol</div>
+                  <div style={{ fontSize: 11, color: "var(--text-muted)" }}>
+                    {session.metadata.kind === "redis_streams" ? "Last Delivered ID" : "Protocol"}
+                  </div>
                   <div className="mono" style={{ fontSize: 16, fontWeight: 600 }}>
                     {details.protocol_type} {details.protocol ? `(${details.protocol})` : ""}
                   </div>
@@ -215,10 +220,18 @@ export function ConsumersTab({ session }: { session: ConnectedSessionInfo }) {
                     <table style={{ width: "100%", borderCollapse: "collapse", fontSize: 12 }}>
                       <thead>
                         <tr style={{ borderBottom: "1px solid var(--border)", color: "var(--text-muted)" }}>
-                          <th style={{ textAlign: "left", padding: "6px 12px" }}>Consumer ID</th>
-                          <th style={{ textAlign: "left", padding: "6px 12px" }}>Client ID</th>
-                          <th style={{ textAlign: "left", padding: "6px 12px" }}>Host</th>
-                          <th style={{ textAlign: "left", padding: "6px 12px" }}>Assignment</th>
+                          <th style={{ textAlign: "left", padding: "6px 12px" }}>
+                            {session.metadata.kind === "redis_streams" ? "Consumer Name" : "Consumer ID"}
+                          </th>
+                          <th style={{ textAlign: "left", padding: "6px 12px" }}>
+                            {session.metadata.kind === "redis_streams" ? "Pending" : "Client ID"}
+                          </th>
+                          <th style={{ textAlign: "left", padding: "6px 12px" }}>
+                            {session.metadata.kind === "redis_streams" ? "Idle" : "Host"}
+                          </th>
+                          <th style={{ textAlign: "left", padding: "6px 12px" }}>
+                            {session.metadata.kind === "redis_streams" ? "Stream" : "Assignment"}
+                          </th>
                         </tr>
                       </thead>
                       <tbody>
