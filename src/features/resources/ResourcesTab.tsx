@@ -86,6 +86,7 @@ export function ResourcesTab({ session }: { session: ConnectedSessionInfo }) {
   const [createDurable, setCreateDurable] = useState(true);
   const [createExchangeType, setCreateExchangeType] = useState("topic");
   const [createPartitions, setCreatePartitions] = useState(1);
+  const [createSubjects, setCreateSubjects] = useState("");
   const [creating, setCreating] = useState(false);
 
   const resources = resourcesByConn[session.connection_id] ?? [];
@@ -1119,6 +1120,19 @@ export function ResourcesTab({ session }: { session: ConnectedSessionInfo }) {
                 </label>
               )}
 
+              {session.metadata.kind === "nats" && (
+                <label>
+                  <div className="field-label">Subjects (comma-separated, optional)</div>
+                  <input
+                    className="input mono"
+                    style={{ width: "100%" }}
+                    placeholder="Defaults to <name>.*"
+                    value={createSubjects}
+                    onChange={(e) => setCreateSubjects(e.target.value)}
+                  />
+                </label>
+              )}
+
               <div style={{ display: "flex", justifyContent: "flex-end", gap: 8, marginTop: 6 }}>
                 <button className="btn" onClick={() => setShowCreate(false)}>
                   Cancel
@@ -1136,7 +1150,14 @@ export function ResourcesTab({ session }: { session: ConnectedSessionInfo }) {
                             : { durable: createDurable }
                           : session.metadata.kind === "kafka"
                             ? { partitions: createPartitions }
-                            : {};
+                            : session.metadata.kind === "nats" && createSubjects.trim()
+                              ? {
+                                  subjects: createSubjects
+                                    .split(",")
+                                    .map((s) => s.trim())
+                                    .filter(Boolean),
+                                }
+                              : {};
                       await api.createResource(session.connection_id, {
                         kind: createKind,
                         name: createName.trim(),

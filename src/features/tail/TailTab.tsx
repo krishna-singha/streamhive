@@ -26,6 +26,7 @@ export function TailTab({ session }: { session: ConnectedSessionInfo }) {
   const [payloadFilter, setPayloadFilter] = useState("");
   const [keyFilter, setKeyFilter] = useState("");
   const [eventFilter, setEventFilter] = useState<string>("all");
+  const [customNatsSubject, setCustomNatsSubject] = useState(">");
   const [tailId, setTailId] = useState<string | null>(null);
   const [paused, setPaused] = useState(false);
   const [droppedWhilePaused, setDroppedWhilePaused] = useState(0);
@@ -70,7 +71,11 @@ export function TailTab({ session }: { session: ConnectedSessionInfo }) {
     };
   }, [session.connection_id, effectiveResourceId]);
 
-  if (!effectiveResourceId) {
+  const isNats = session.metadata.kind === "nats";
+  const tailSource =
+    effectiveResourceId ?? (isNats ? `subject:${customNatsSubject.trim() || ">"}` : null);
+
+  if (!tailSource) {
     return (
       <div className="empty-state">
         No resources found on this connection. Refresh or create a resource first.
@@ -103,7 +108,7 @@ export function TailTab({ session }: { session: ConnectedSessionInfo }) {
       setDroppedWhilePaused(0);
       const id = await api.startTail(
         session.connection_id,
-        effectiveResourceId,
+        tailSource,
         {
           start: buildStartPoint(),
           partition: partitionFilter === "" ? null : Number(partitionFilter),
@@ -158,19 +163,30 @@ export function TailTab({ session }: { session: ConnectedSessionInfo }) {
       )}
 
       <div className="toolbar">
-        <select
-          className="select mono"
-          style={{ maxWidth: 220 }}
-          disabled={!!tailId}
-          value={effectiveResourceId}
-          onChange={(e) => selectResource(e.target.value)}
-        >
-          {resources.map((r) => (
-            <option key={r.id} value={r.id}>
-              {r.name}
-            </option>
-          ))}
-        </select>
+        {resources.length > 0 ? (
+          <select
+            className="select mono"
+            style={{ maxWidth: 220 }}
+            disabled={!!tailId}
+            value={effectiveResourceId ?? ""}
+            onChange={(e) => selectResource(e.target.value)}
+          >
+            {resources.map((r) => (
+              <option key={r.id} value={r.id}>
+                {r.name}
+              </option>
+            ))}
+          </select>
+        ) : (
+          <input
+            className="input mono"
+            style={{ width: 190 }}
+            disabled={!!tailId}
+            value={customNatsSubject}
+            onChange={(e) => setCustomNatsSubject(e.target.value)}
+            placeholder="Core subject (e.g. > or orders.*)"
+          />
+        )}
         <span className="badge badge-blue">Mode: {tailCap?.mode ?? "read_only"}</span>
         <select
           className="select"

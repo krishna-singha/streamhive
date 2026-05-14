@@ -11,6 +11,7 @@ export function PublishTab({ session }: { session: ConnectedSessionInfo }) {
   const [keyText, setKeyText] = useState("");
   const [headersText, setHeadersText] = useState("");
   const [payloadText, setPayloadText] = useState('{\n  "event": "test",\n  "ok": true\n}');
+  const [customNatsSubject, setCustomNatsSubject] = useState("demo.events");
   const [sending, setSending] = useState(false);
   const [lastResult, setLastResult] = useState<string | null>(null);
 
@@ -35,7 +36,11 @@ export function PublishTab({ session }: { session: ConnectedSessionInfo }) {
     return publishableResources[0]?.id ?? null;
   }, [selectedResourceId, publishableResources]);
 
-  if (!effectiveTarget) {
+  const isNats = session.metadata.kind === "nats";
+  const resolvedTarget =
+    effectiveTarget ?? (isNats && customNatsSubject.trim() ? `subject:${customNatsSubject.trim()}` : null);
+
+  if (!resolvedTarget && !isNats) {
     return (
       <div className="empty-state">
         No publishable resources found. Create a topic/queue first.
@@ -60,14 +65,15 @@ export function PublishTab({ session }: { session: ConnectedSessionInfo }) {
           };
         });
 
-      const res = await api.publishMessage(session.connection_id, effectiveTarget, {
+      if (!resolvedTarget) return;
+      const res = await api.publishMessage(session.connection_id, resolvedTarget, {
         key: keyText ? utf8ToBytes(keyText) : null,
         headers,
         payload: utf8ToBytes(payloadText),
         attributes: {},
       });
       setLastResult(`Published (${res.id ?? "ok"})`);
-      setStatus(`Published to ${effectiveTarget}`);
+      setStatus(`Published to ${resolvedTarget}`);
     } catch (e) {
       setError(extractErrorMessage(e));
     } finally {
@@ -86,19 +92,31 @@ export function PublishTab({ session }: { session: ConnectedSessionInfo }) {
       )}
 
       <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
-        <span style={{ color: "var(--text-muted)" }}>Target Resource:</span>
-        <select
-          className="select mono"
-          style={{ minWidth: 260 }}
-          value={effectiveTarget}
-          onChange={(e) => selectResource(e.target.value)}
-        >
-          {publishableResources.map((r) => (
-            <option key={r.id} value={r.id}>
-              {r.name} ({r.kind})
-            </option>
-          ))}
-        </select>
+        <span style={{ color: "var(--text-muted)" }}>
+          {publishableResources.length > 0 ? "Target Resource:" : "Core NATS Subject:"}
+        </span>
+        {publishableResources.length > 0 ? (
+          <select
+            className="select mono"
+            style={{ minWidth: 260 }}
+            value={effectiveTarget ?? ""}
+            onChange={(e) => selectResource(e.target.value)}
+          >
+            {publishableResources.map((r) => (
+              <option key={r.id} value={r.id}>
+                {r.name} ({r.kind})
+              </option>
+            ))}
+          </select>
+        ) : (
+          <input
+            className="input mono"
+            style={{ minWidth: 260 }}
+            value={customNatsSubject}
+            onChange={(e) => setCustomNatsSubject(e.target.value)}
+            placeholder="e.g. orders.created"
+          />
+        )}
       </div>
 
       <label style={{ display: "block" }}>
