@@ -1,12 +1,13 @@
 use async_trait::async_trait;
 use connector_sdk::{
-    BrowseCapability, BrowseMode, BrowseQuery, Browser, CapabilitySet, ConfigField, ConfigSchema,
-    ConnectionInfo, Connector, ConnectorConfig, ConnectorFactory, ConnectorMetadata, FailedItem,
-    FailedPage, FailureStore, FailureStoreInfo, FieldKind, FilterCapability, ItemOutcome,
-    ItemResult, Message, MessagePage, MessagePosition, MessageRef, NewMessage, Page, PageRequest,
-    PublishResult, Publisher, Resource, ResourceDetails, ResourceDiscovery, ResourceId,
-    ResourceKind, ResourcePage, RetryOptions, Secrets, StartPointKind, TailCapability, TailEvent,
-    TailHandle, TailMode, TailOptions, Tailer, Topology, TopologyProvider,
+    BrowseCapability, BrowseMode, BrowseQuery, Browser, CapabilitySet, ConfigEntry, ConfigField,
+    ConfigSchema, ConnectionInfo, Connector, ConnectorConfig, ConnectorFactory, ConnectorMetadata,
+    FailedItem, FailedPage, FailureStore, FailureStoreInfo, FieldKind, FilterCapability,
+    ItemOutcome, ItemResult, Message, MessagePage, MessagePosition, MessageRef, NewMessage, Page,
+    PageRequest, PublishResult, Publisher, Resource, ResourceDelete, ResourceDetails,
+    ResourceDiscovery, ResourceId, ResourceKind, ResourcePage, ResourcePurge, RetryOptions,
+    Secrets, StartPointKind, TailCapability, TailEvent, TailHandle, TailMode, TailOptions, Tailer,
+    Topology, TopologyProvider,
 };
 use redis::Value;
 use redis_core::{value_to_string, RedisConfig, RedisCore};
@@ -92,8 +93,8 @@ impl Connector for SidekiqConnector {
             resource_discovery: true,
             resource_create: false,
             resource_update: false,
-            resource_delete: false,
-            resource_purge: false,
+            resource_delete: true,
+            resource_purge: true,
             publish: true,
             browse: Some(BrowseCapability {
                 mode: BrowseMode::ReadOnly,
@@ -125,7 +126,7 @@ impl Connector for SidekiqConnector {
     }
 
     async fn overview(&self) -> connector_sdk::Result<connector_sdk::OverviewData> {
-        use connector_sdk::{AttentionItem, OverviewStat, OverviewTable};
+        use connector_sdk::{OverviewStat, OverviewTable};
         let queues = self
             .list_resources(None, PageRequest::default())
             .await?
@@ -153,28 +154,70 @@ impl Connector for SidekiqConnector {
                 _ => 0,
             }
         };
+        let get_int = |key: String| async move {
+            let mut cmd = redis::cmd("GET");
+            cmd.arg(key);
+            match self.core.query_value(&cmd).await {
+                Ok(v) => value_to_string(&v).and_then(|s| s.parse::<i64>().ok()).unwrap_or(0),
+                _ => 0,
+            }
+        };
         let scheduled = zcard(self.k("schedule")).await;
         let retries = zcard(self.k("retry")).await;
         let dead = zcard(self.k("dead")).await;
+        let processed = get_int(self.k("stat:processed")).await;
+        let total_failed = get_int(self.k("stat:failed")).await;
 
-        let mut attention = Vec::new();
-        if dead > 0 {
-            attention.push(AttentionItem {
-                resource_id: None,
-                title: "Sidekiq Dead Set".into(),
-                detail: format!("{dead} dead job(s) require manual review"),
-                severity: "error".into(),
-                target_tab: Some("failures".into()),
-            });
-        }
-        if retries > 0 {
-            attention.push(AttentionItem {
-                resource_id: None,
-                title: "Sidekiq Retry Set".into(),
-                detail: format!("{retries} job(s) waiting for retry"),
-                severity: "warn".into(),
-                target_tab: Some("failures".into()),
-            });
+        let mut proc_cmd = redis::cmd("SMEMBERS");
+        proc_cmd.arg(self.k("processes"));
+        let mut proc_rows = Vec::new();
+        if let Ok(Value::Array(procs)) = self.core.query_value(&proc_cmd).await {
+            for p_val in procs {
+                let Some(proc_id) = value_to_string(&p_val) else { continue };
+                let mut hcmd = redis::cmd("HGETALL");
+                hcmd.arg(self.k(&proc_id));
+                if let Ok(Value::Array(kvs)) = self.core.query_value(&hcmd).await {
+                    let mut info_json = String::new();
+                    let mut busy = String::from("0");
+                    for pair in kvs.chunks_exact(2) {
+                        let Some(k) = value_to_string(&pair[0]) else { continue };
+                        let v = value_to_string(&pair[1]).unwrap_or_default();
+                        if k == "info" {
+                            info_json = v;
+                        } else if k == "busy" {
+                            busy = v;
+                        }
+                    }
+                    let parsed: serde_json::Value =
+                        serde_json::from_str(&info_json).unwrap_or(serde_json::Value::Null);
+                    let hostname = parsed
+                        .get("hostname")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("—")
+                        .to_string();
+                    let concurrency = parsed
+                        .get("concurrency")
+                        .and_then(|v| v.as_u64())
+                        .map(|n| n.to_string())
+                        .unwrap_or_else(|| "—".into());
+                    let q_list = parsed
+                        .get("queues")
+                        .and_then(|v| v.as_array())
+                        .map(|arr| {
+                            arr.iter()
+                                .filter_map(|x| x.as_str())
+                                .collect::<Vec<_>>()
+                                .join(", ")
+                        })
+                        .unwrap_or_else(|| "—".into());
+                    proc_rows.push(vec![
+                        proc_id,
+                        hostname,
+                        format!("{busy} / {concurrency}"),
+                        q_list,
+                    ]);
+                }
+            }
         }
 
         let extra = vec![
@@ -203,19 +246,47 @@ impl Connector for SidekiqConnector {
                 value: dead.to_string(),
                 tone: Some(if dead > 0 { "error" } else { "ok" }.into()),
             },
+            OverviewStat {
+                label: "Processed".into(),
+                value: processed.to_string(),
+                tone: Some("ok".into()),
+            },
+            OverviewStat {
+                label: "Total Failed".into(),
+                value: total_failed.to_string(),
+                tone: None,
+            },
+            OverviewStat {
+                label: "Active Processes".into(),
+                value: proc_rows.len().to_string(),
+                tone: None,
+            },
         ];
-        let tables = if rows.is_empty() {
-            vec![]
-        } else {
-            vec![OverviewTable {
+        let mut tables = Vec::new();
+        if !rows.is_empty() {
+            tables.push(OverviewTable {
                 title: "Sidekiq Queues".into(),
                 columns: vec!["Queue".into(), "Waiting Jobs".into()],
                 rows,
                 row_resource_ids: row_ids,
                 row_highlights: vec![],
-            }]
-        };
-        self.core.info_overview(extra, tables, attention).await
+            });
+        }
+        if !proc_rows.is_empty() {
+            tables.push(OverviewTable {
+                title: "Sidekiq Processes".into(),
+                columns: vec![
+                    "Process".into(),
+                    "Hostname".into(),
+                    "Busy / Concurrency".into(),
+                    "Queues".into(),
+                ],
+                rows: proc_rows,
+                row_resource_ids: vec![],
+                row_highlights: vec![],
+            });
+        }
+        self.core.info_overview(extra, tables, vec![]).await
     }
 
     async fn disconnect(&self) -> connector_sdk::Result<()> {
@@ -223,6 +294,12 @@ impl Connector for SidekiqConnector {
     }
 
     fn as_resource_discovery(&self) -> Option<&dyn ResourceDiscovery> {
+        Some(self)
+    }
+    fn as_resource_delete(&self) -> Option<&dyn ResourceDelete> {
+        Some(self)
+    }
+    fn as_resource_purge(&self) -> Option<&dyn ResourcePurge> {
         Some(self)
     }
     fn as_publisher(&self) -> Option<&dyn Publisher> {
@@ -256,12 +333,18 @@ impl ResourceDiscovery for SidekiqConnector {
         if let Value::Array(arr) = val {
             for v in arr {
                 if let Some(q) = value_to_string(&v) {
+                    let mut lcmd = redis::cmd("LLEN");
+                    lcmd.arg(self.k(&format!("queue:{q}")));
+                    let len = match self.core.query_value(&lcmd).await {
+                        Ok(Value::Int(i)) => i,
+                        _ => 0,
+                    };
                     items.push(Resource {
                         id: ResourceId::new(&q),
                         kind: ResourceKind::JobQueue,
                         name: q,
                         parent: None,
-                        metadata: BTreeMap::new(),
+                        metadata: BTreeMap::from([("size".into(), serde_json::json!(len))]),
                     });
                 }
             }
@@ -274,24 +357,72 @@ impl ResourceDiscovery for SidekiqConnector {
     }
 
     async fn describe(&self, id: &ResourceId) -> connector_sdk::Result<ResourceDetails> {
+        let q = id.as_str();
         let mut cmd = redis::cmd("LLEN");
-        cmd.arg(self.k(&format!("queue:{}", id.as_str())));
+        cmd.arg(self.k(&format!("queue:{q}")));
         let len = match self.core.query_value(&cmd).await {
             Ok(Value::Int(i)) => i,
             _ => 0,
         };
+        let configs = vec![
+            ConfigEntry {
+                name: "queue".into(),
+                value: Some(q.to_string()),
+                source: "sidekiq".into(),
+                is_read_only: true,
+                is_sensitive: false,
+            },
+            ConfigEntry {
+                name: "waiting_jobs".into(),
+                value: Some(len.to_string()),
+                source: "sidekiq".into(),
+                is_read_only: true,
+                is_sensitive: false,
+            },
+            ConfigEntry {
+                name: "namespace".into(),
+                value: Some(self.ns.clone().unwrap_or_else(|| "(none)".into())),
+                source: "connection".into(),
+                is_read_only: true,
+                is_sensitive: false,
+            },
+        ];
         Ok(ResourceDetails {
             resource: Resource {
                 id: id.clone(),
                 kind: ResourceKind::JobQueue,
-                name: id.as_str().to_string(),
+                name: q.to_string(),
                 parent: None,
-                metadata: BTreeMap::new(),
+                metadata: BTreeMap::from([("size".into(), serde_json::json!(len))]),
             },
             attributes: BTreeMap::from([("size".into(), serde_json::json!(len))]),
             children: vec![],
-            configs: vec![],
+            configs,
         })
+    }
+}
+
+#[async_trait]
+impl ResourcePurge for SidekiqConnector {
+    async fn purge(&self, id: &ResourceId) -> connector_sdk::Result<()> {
+        let mut cmd = redis::cmd("DEL");
+        cmd.arg(self.k(&format!("queue:{}", id.as_str())));
+        self.core.query_value(&cmd).await?;
+        Ok(())
+    }
+}
+
+#[async_trait]
+impl ResourceDelete for SidekiqConnector {
+    async fn delete(&self, id: &ResourceId) -> connector_sdk::Result<()> {
+        let q = id.as_str();
+        let mut srem = redis::cmd("SREM");
+        srem.arg(self.k("queues")).arg(q);
+        self.core.query_value(&srem).await?;
+        let mut del = redis::cmd("DEL");
+        del.arg(self.k(&format!("queue:{q}")));
+        self.core.query_value(&del).await?;
+        Ok(())
     }
 }
 

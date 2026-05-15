@@ -54,6 +54,9 @@ function formatResourceMetadata(r: Resource): string {
     ];
     return parts.join(" · ");
   }
+  if (r.kind === "job_queue" && m.size != null) {
+    return `${m.size} waiting jobs`;
+  }
   if (r.kind === "stream" && m.length != null) {
     const parts = [`${m.length} entries`];
     if (m.groups != null) parts.push(`${m.groups} groups`);
@@ -384,6 +387,12 @@ export function ResourcesTab({ session }: { session: ConnectedSessionInfo }) {
                     value: String(details.attributes.backing_streams),
                   });
                 }
+                if (details.attributes?.size != null) {
+                  statCards.push({
+                    label: "Waiting Jobs",
+                    value: String(details.attributes.size),
+                  });
+                }
                 if (details.attributes?.length != null) {
                   statCards.push({
                     label: "Entries",
@@ -537,6 +546,7 @@ export function ResourcesTab({ session }: { session: ConnectedSessionInfo }) {
                   "subjects",
                   "subject",
                   "backing_streams",
+                  "size",
                 ]);
                 const extraAttrs = Object.fromEntries(
                   Object.entries(details.attributes).filter(([k]) => !cardKeys.has(k))
