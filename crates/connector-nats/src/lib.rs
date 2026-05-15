@@ -189,6 +189,7 @@ impl Connector for NatsConnector {
             value: self.urls.len().to_string(),
             tone: Some("info".into()),
         }];
+        let mut conn_rows = Vec::new();
         if let Some(ref mon) = self.monitoring_url {
             let base = mon.trim_end_matches('/');
             let http = reqwest::Client::builder()
@@ -217,6 +218,57 @@ impl Connector for NatsConnector {
                             value: conns.to_string(),
                             tone: None,
                         });
+                    }
+                    if let Some(subs) = v.get("subscriptions").and_then(|x| x.as_u64()) {
+                        stats.push(OverviewStat {
+                            label: "Subscriptions".into(),
+                            value: subs.to_string(),
+                            tone: None,
+                        });
+                    }
+                    if let Some(mem) = v.get("mem").and_then(|x| x.as_u64()) {
+                        stats.push(OverviewStat {
+                            label: "Memory".into(),
+                            value: format!("{:.1} MiB", mem as f64 / (1024.0 * 1024.0)),
+                            tone: None,
+                        });
+                    }
+                    if let (Some(in_m), Some(out_m)) = (
+                        v.get("in_msgs").and_then(|x| x.as_u64()),
+                        v.get("out_msgs").and_then(|x| x.as_u64()),
+                    ) {
+                        stats.push(OverviewStat {
+                            label: "Msgs In / Out".into(),
+                            value: format!("{in_m} / {out_m}"),
+                            tone: None,
+                        });
+                    }
+                    if let Some(slow) = v.get("slow_consumers").and_then(|x| x.as_u64()) {
+                        stats.push(OverviewStat {
+                            label: "Slow Consumers".into(),
+                            value: slow.to_string(),
+                            tone: Some(if slow > 0 { "warn" } else { "ok" }.into()),
+                        });
+                    }
+                }
+            }
+            if let Ok(resp) = http.get(format!("{base}/connz")).send().await {
+                if let Ok(v) = resp.json::<serde_json::Value>().await {
+                    if let Some(conns) = v.get("connections").and_then(|x| x.as_array()) {
+                        for c in conns.iter().take(50) {
+                            conn_rows.push(vec![
+                                c.get("cid").and_then(|x| x.as_u64()).map(|n| n.to_string()).unwrap_or_else(|| "—".into()),
+                                format!(
+                                    "{}:{}",
+                                    c.get("ip").and_then(|x| x.as_str()).unwrap_or("—"),
+                                    c.get("port").and_then(|x| x.as_u64()).unwrap_or(0)
+                                ),
+                                c.get("name").and_then(|x| x.as_str()).filter(|s| !s.is_empty()).unwrap_or("—").to_string(),
+                                c.get("lang").and_then(|x| x.as_str()).unwrap_or("—").to_string(),
+                                c.get("subscriptions").and_then(|x| x.as_u64()).unwrap_or(0).to_string(),
+                                c.get("pending_bytes").and_then(|x| x.as_u64()).unwrap_or(0).to_string(),
+                            ]);
+                        }
                     }
                 }
             }
@@ -265,10 +317,9 @@ impl Connector for NatsConnector {
             tone: None,
         });
 
-        let tables = if js_rows.is_empty() {
-            vec![]
-        } else {
-            vec![OverviewTable {
+        let mut tables = Vec::new();
+        if !js_rows.is_empty() {
+            tables.push(OverviewTable {
                 title: "JetStream Streams".into(),
                 columns: vec![
                     "Name".into(),
@@ -283,8 +334,24 @@ impl Connector for NatsConnector {
                 rows: js_rows,
                 row_resource_ids: js_ids,
                 row_highlights: vec![],
-            }]
-        };
+            });
+        }
+        if !conn_rows.is_empty() {
+            tables.push(OverviewTable {
+                title: "Client Connections".into(),
+                columns: vec![
+                    "CID".into(),
+                    "Peer".into(),
+                    "Name".into(),
+                    "Lang".into(),
+                    "Subs".into(),
+                    "Pending Bytes".into(),
+                ],
+                rows: conn_rows,
+                row_resource_ids: vec![],
+                row_highlights: vec![],
+            });
+        }
 
         Ok(OverviewData {
             refreshed_at_ms: 0,
