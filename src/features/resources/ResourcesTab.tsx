@@ -184,14 +184,20 @@ export function ResourcesTab({ session }: { session: ConnectedSessionInfo }) {
         }
       } else if (type === "recreate") {
         const partitions = Number(resource.metadata?.partitions) || 1;
+        const opts: Record<string, unknown> =
+          session.metadata.kind === "kafka"
+            ? { partitions }
+            : session.metadata.kind === "nats" && Array.isArray(resource.metadata?.subjects)
+              ? { subjects: resource.metadata.subjects }
+              : {};
         await api.deleteResource(session.connection_id, resource.id);
         await api.createResource(session.connection_id, {
           kind: resource.kind,
           name: resource.name,
-          options: { partitions },
+          options: opts,
         });
         await loadResources(session.connection_id);
-        setStatus(`Recreated '${resource.name}' (${partitions} partition(s))`);
+        setStatus(`Recreated '${resource.name}'`);
       }
     } catch (e) {
       setError(extractErrorMessage(e));
@@ -829,6 +835,8 @@ export function ResourcesTab({ session }: { session: ConnectedSessionInfo }) {
           {rows.map((r) => {
             const internal = isInternal(r);
             const isExchange = r.kind === "exchange";
+            const isSubject = r.kind === "subject";
+            const noBrowseOrMutate = isExchange || isSubject;
             return (
               <tr
                 key={r.id}
@@ -893,7 +901,7 @@ export function ResourcesTab({ session }: { session: ConnectedSessionInfo }) {
                             textAlign: "left",
                           }}
                         >
-                          {session.capabilities.browse && !isExchange && (
+                          {session.capabilities.browse && !noBrowseOrMutate && (
                             <button
                               className="tree-row"
                               style={{ border: "none", background: "transparent", width: "100%" }}
@@ -923,7 +931,7 @@ export function ResourcesTab({ session }: { session: ConnectedSessionInfo }) {
                               </span>
                             </button>
                           )}
-                          {session.capabilities.resource_purge && !isExchange && !session.read_only && (
+                          {session.capabilities.resource_purge && !noBrowseOrMutate && !session.read_only && (
                             <button
                               className="tree-row"
                               style={{ border: "none", background: "transparent", width: "100%", color: "#fcd34d" }}
@@ -939,6 +947,7 @@ export function ResourcesTab({ session }: { session: ConnectedSessionInfo }) {
                           )}
                           {session.capabilities.resource_delete &&
                             session.capabilities.resource_create &&
+                            !isSubject &&
                             !session.read_only && (
                               <button
                                 className="tree-row"
@@ -953,7 +962,7 @@ export function ResourcesTab({ session }: { session: ConnectedSessionInfo }) {
                                 </span>
                               </button>
                             )}
-                          {session.capabilities.resource_delete && !session.read_only && (
+                          {session.capabilities.resource_delete && !isSubject && !session.read_only && (
                             <button
                               className="tree-row"
                               style={{ border: "none", background: "transparent", width: "100%", color: "#fca5a5" }}

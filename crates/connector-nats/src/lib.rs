@@ -444,7 +444,7 @@ impl Connector for NatsConnector {
                 "Idle".into()
             },
             protocol_type: format!("{:?}", info.config.deliver_policy),
-            protocol: "jetstream-consumer".into(),
+            protocol: String::new(),
             members,
             offsets,
         })
@@ -659,6 +659,12 @@ impl ResourceCreate for NatsConnector {
 #[async_trait]
 impl ResourceDelete for NatsConnector {
     async fn delete(&self, id: &ResourceId) -> connector_sdk::Result<()> {
+        if id.as_str().starts_with("subject:") {
+            return Err(ConnectorError::new(
+                ConnectorErrorKind::InvalidRequest,
+                "Core NATS subjects are ephemeral and cannot be deleted directly; delete the backing JetStream stream instead.",
+            ));
+        }
         let name = id.as_str().strip_prefix("stream:").unwrap_or(id.as_str());
         self.js
             .delete_stream(name)

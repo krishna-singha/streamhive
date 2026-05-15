@@ -172,7 +172,11 @@ export function ConsumersTab({ session }: { session: ConnectedSessionInfo }) {
                 </div>
                 <div className="card" style={{ padding: "10px 12px" }}>
                   <div style={{ fontSize: 11, color: "var(--text-muted)" }}>
-                    {session.metadata.kind === "redis_streams" ? "Last Delivered ID" : "Protocol"}
+                    {session.metadata.kind === "redis_streams"
+                      ? "Last Delivered ID"
+                      : session.metadata.kind === "nats"
+                        ? "Deliver Policy"
+                        : "Protocol"}
                   </div>
                   <div className="mono" style={{ fontSize: 16, fontWeight: 600 }}>
                     {details.protocol_type} {details.protocol ? `(${details.protocol})` : ""}
