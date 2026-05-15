@@ -232,7 +232,9 @@ export function ResourcesTab({ session }: { session: ConnectedSessionInfo }) {
               <button className="btn" onClick={() => handleDescribe(details.resource.id)}>
                 <RefreshCw size={12} /> Refresh
               </button>
-              {session.capabilities.browse && details.resource.kind !== "exchange" && (
+              {session.capabilities.browse &&
+                details.resource.kind !== "exchange" &&
+                details.resource.kind !== "subject" && (
                 <button
                   className="btn btn-primary"
                   onClick={() => {
@@ -337,6 +339,43 @@ export function ResourcesTab({ session }: { session: ConnectedSessionInfo }) {
                   statCards.push({
                     label: "Durable",
                     value: details.attributes.durable ? "yes" : "no",
+                  });
+                }
+                if (details.attributes?.bytes != null) {
+                  const b = Number(details.attributes.bytes);
+                  statCards.push({
+                    label: "Stored Bytes",
+                    value: b >= 1024 * 1024 ? `${(b / (1024 * 1024)).toFixed(1)} MiB` : b >= 1024 ? `${(b / 1024).toFixed(1)} KiB` : `${b} B`,
+                  });
+                }
+                if (details.attributes?.first_seq != null && details.attributes?.last_seq != null) {
+                  statCards.push({
+                    label: "Sequence Range",
+                    value: `${details.attributes.first_seq} – ${details.attributes.last_seq}`,
+                  });
+                }
+                if (details.attributes?.storage != null) {
+                  statCards.push({
+                    label: "Storage",
+                    value: String(details.attributes.storage),
+                  });
+                }
+                if (details.attributes?.retention != null) {
+                  statCards.push({
+                    label: "Retention",
+                    value: String(details.attributes.retention),
+                  });
+                }
+                if (details.attributes?.replicas != null) {
+                  statCards.push({
+                    label: "Replicas",
+                    value: String(details.attributes.replicas),
+                  });
+                }
+                if (details.attributes?.backing_streams != null && String(details.attributes.backing_streams) !== "") {
+                  statCards.push({
+                    label: "Backing Streams",
+                    value: String(details.attributes.backing_streams),
                   });
                 }
                 if (details.attributes?.length != null) {
@@ -483,6 +522,15 @@ export function ResourcesTab({ session }: { session: ConnectedSessionInfo }) {
                   "length",
                   "groups",
                   "pending",
+                  "bytes",
+                  "first_seq",
+                  "last_seq",
+                  "storage",
+                  "retention",
+                  "replicas",
+                  "subjects",
+                  "subject",
+                  "backing_streams",
                 ]);
                 const extraAttrs = Object.fromEntries(
                   Object.entries(details.attributes).filter(([k]) => !cardKeys.has(k))

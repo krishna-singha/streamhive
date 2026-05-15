@@ -6,11 +6,11 @@ use async_nats::jetstream::{
 use async_trait::async_trait;
 use connector_sdk::{
     BrowseCapability, BrowseMode, BrowseQuery, BrowseStart, Browser, CapabilitySet,
-    CompiledTailFilter, ConfigField, ConfigSchema, ConnectionInfo, Connector, ConnectorConfig,
-    ConnectorError, ConnectorErrorKind, ConnectorFactory, ConnectorMetadata, ConsumerGroupDetails,
-    ConsumerGroupMember, ConsumerGroupPartitionOffset, ConsumerGroupSummary, CreateResource,
-    FailedItem, FailedPage, FailureMapping, FailureStore, FailureStoreInfo, FieldKind,
-    FilterCapability, Header, Health, ItemOutcome, ItemResult, Message, MessagePage,
+    CompiledTailFilter, ConfigEntry, ConfigField, ConfigSchema, ConnectionInfo, Connector,
+    ConnectorConfig, ConnectorError, ConnectorErrorKind, ConnectorFactory, ConnectorMetadata,
+    ConsumerGroupDetails, ConsumerGroupMember, ConsumerGroupPartitionOffset, ConsumerGroupSummary,
+    CreateResource, FailedItem, FailedPage, FailureMapping, FailureStore, FailureStoreInfo,
+    FieldKind, FilterCapability, Header, Health, ItemOutcome, ItemResult, Message, MessagePage,
     MessagePosition, MessageRef, NewMessage, NodeRole, Page, PageRequest, PublishResult,
     Publisher, Resource, ResourceCreate, ResourceDelete, ResourceDetails, ResourceDiscovery,
     ResourceId, ResourceKind, ResourcePage, ResourcePurge, RetryOptions, Secrets, StartPoint,
@@ -533,6 +533,46 @@ impl ResourceDiscovery for NatsConnector {
     }
 
     async fn describe(&self, id: &ResourceId) -> connector_sdk::Result<ResourceDetails> {
+        let mk_cfg = |name: &str, value: String, source: &str| ConfigEntry {
+            name: name.into(),
+            value: Some(value),
+            source: source.into(),
+            is_read_only: true,
+            is_sensitive: false,
+        };
+
+        if let Some(subj) = id.as_str().strip_prefix("subject:") {
+            let mut backing = Vec::new();
+            let mut streams = self.js.streams();
+            while let Some(Ok(info)) = streams.next().await {
+                if info.config.subjects.iter().any(|s| s == subj) {
+                    backing.push(info.config.name);
+                }
+            }
+            return Ok(ResourceDetails {
+                resource: Resource {
+                    id: id.clone(),
+                    kind: ResourceKind::Subject,
+                    name: subj.to_string(),
+                    parent: None,
+                    metadata: BTreeMap::new(),
+                },
+                attributes: BTreeMap::from([
+                    ("subject".into(), serde_json::json!(subj)),
+                    ("backing_streams".into(), serde_json::json!(backing.join(", "))),
+                ]),
+                children: vec![],
+                configs: vec![
+                    mk_cfg("subject", subj.to_string(), "subject"),
+                    mk_cfg(
+                        "backing_streams",
+                        if backing.is_empty() { "none (Core NATS)".into() } else { backing.join(", ") },
+                        "jetstream",
+                    ),
+                ],
+            });
+        }
+
         let name = id.as_str().strip_prefix("stream:").unwrap_or(id.as_str());
         let mut stream = self
             .js
@@ -543,6 +583,20 @@ impl ResourceDiscovery for NatsConnector {
             .info()
             .await
             .map_err(|e| ConnectorError::new(ConnectorErrorKind::Broker, e.to_string()))?;
+
+        let configs = vec![
+            mk_cfg("subjects", info.config.subjects.join(", "), "stream"),
+            mk_cfg("storage", format!("{:?}", info.config.storage), "stream"),
+            mk_cfg("retention", format!("{:?}", info.config.retention), "stream"),
+            mk_cfg("discard", format!("{:?}", info.config.discard), "stream"),
+            mk_cfg("replicas", info.config.num_replicas.to_string(), "stream"),
+            mk_cfg("allow_direct", info.config.allow_direct.to_string(), "stream"),
+            mk_cfg("max_messages", info.config.max_messages.to_string(), "stream"),
+            mk_cfg("max_bytes", info.config.max_bytes.to_string(), "stream"),
+            mk_cfg("max_age_secs", info.config.max_age.as_secs().to_string(), "stream"),
+            mk_cfg("duplicate_window_secs", info.config.duplicate_window.as_secs().to_string(), "stream"),
+        ];
+
         Ok(ResourceDetails {
             resource: Resource {
                 id: id.clone(),
@@ -554,10 +608,16 @@ impl ResourceDiscovery for NatsConnector {
             attributes: BTreeMap::from([
                 ("messages".into(), serde_json::json!(info.state.messages)),
                 ("bytes".into(), serde_json::json!(info.state.bytes)),
+                ("consumers".into(), serde_json::json!(info.state.consumer_count)),
+                ("first_seq".into(), serde_json::json!(info.state.first_sequence)),
+                ("last_seq".into(), serde_json::json!(info.state.last_sequence)),
+                ("storage".into(), serde_json::json!(format!("{:?}", info.config.storage))),
+                ("retention".into(), serde_json::json!(format!("{:?}", info.config.retention))),
+                ("replicas".into(), serde_json::json!(info.config.num_replicas)),
                 ("subjects".into(), serde_json::json!(info.config.subjects)),
             ]),
             children: vec![],
-            configs: vec![],
+            configs,
         })
     }
 }
@@ -844,13 +904,27 @@ impl Tailer for NatsConnector {
                         }
                         maybe = messages.next() => {
                             if let Some(Ok(m)) = maybe {
-                                let seq = m.info().map(|i| i.stream_sequence).unwrap_or(0);
+                                let info = m.info().ok();
+                                let seq = info.as_ref().map(|i| i.stream_sequence).unwrap_or(0);
+                                let ts = info.as_ref().map(|i| i.published.unix_timestamp_nanos() as i64 / 1_000_000);
+                                let hdrs = m
+                                    .headers
+                                    .as_ref()
+                                    .map(|hm| {
+                                        hm.iter()
+                                            .map(|(k, v)| Header {
+                                                key: k.to_string(),
+                                                value: format!("{v:?}").into_bytes(),
+                                            })
+                                            .collect()
+                                    })
+                                    .unwrap_or_default();
                                 let msg = Message {
                                     id: Some(seq.to_string()),
                                     key: Some(m.subject.as_str().as_bytes().to_vec()),
-                                    headers: vec![],
+                                    headers: hdrs,
                                     payload: m.payload.to_vec(),
-                                    timestamp: None,
+                                    timestamp: ts,
                                     position: Some(MessagePosition::JetStream { sequence: seq }),
                                     metadata: BTreeMap::new(),
                                 };
@@ -866,10 +940,15 @@ impl Tailer for NatsConnector {
                 }
             });
         } else {
-            // Core NATS ephemeral subscription
+            // Core NATS ephemeral subscription (strip "subject:" prefix if present)
+            let subject = source
+                .as_str()
+                .strip_prefix("subject:")
+                .unwrap_or(source.as_str())
+                .to_string();
             let mut sub = self
                 .client
-                .subscribe(source.as_str().to_string())
+                .subscribe(subject)
                 .await
                 .map_err(|e| ConnectorError::new(ConnectorErrorKind::Broker, e.to_string()))?;
             tokio::spawn(async move {
@@ -882,12 +961,28 @@ impl Tailer for NatsConnector {
                         }
                         maybe = sub.next() => {
                             if let Some(m) = maybe {
+                                let now_ms = std::time::SystemTime::now()
+                                    .duration_since(std::time::UNIX_EPOCH)
+                                    .unwrap_or_default()
+                                    .as_millis() as i64;
+                                let hdrs = m
+                                    .headers
+                                    .as_ref()
+                                    .map(|hm| {
+                                        hm.iter()
+                                            .map(|(k, v)| Header {
+                                                key: k.to_string(),
+                                                value: format!("{v:?}").into_bytes(),
+                                            })
+                                            .collect()
+                                    })
+                                    .unwrap_or_default();
                                 let msg = Message {
                                     id: None,
                                     key: Some(m.subject.as_str().as_bytes().to_vec()),
-                                    headers: vec![],
+                                    headers: hdrs,
                                     payload: m.payload.to_vec(),
-                                    timestamp: None,
+                                    timestamp: Some(now_ms),
                                     position: None,
                                     metadata: BTreeMap::new(),
                                 };
