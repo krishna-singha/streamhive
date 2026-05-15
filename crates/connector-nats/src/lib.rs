@@ -513,6 +513,7 @@ impl ResourceCreate for NatsConnector {
             .create_stream(StreamConfig {
                 name: request.name.clone(),
                 subjects,
+                allow_direct: true,
                 ..Default::default()
             })
             .await
@@ -655,7 +656,7 @@ impl Browser for NatsConnector {
         let mut items = Vec::new();
         let end_seq = (start_seq + limit as u64 - 1).min(last_seq);
         for seq in start_seq..=end_seq {
-            if let Ok(raw) = stream.direct_get(seq).await {
+            if let Ok(raw) = stream.get_raw_message(seq).await {
                 items.push(Message {
                     id: Some(seq.to_string()),
                     key: Some(raw.subject.as_str().as_bytes().to_vec()),
@@ -668,7 +669,7 @@ impl Browser for NatsConnector {
                         })
                         .collect(),
                     payload: raw.payload.to_vec(),
-                    timestamp: None,
+                    timestamp: Some(raw.time.unix_timestamp_nanos() as i64 / 1_000_000),
                     position: Some(MessagePosition::JetStream { sequence: seq }),
                     metadata: BTreeMap::new(),
                 });
