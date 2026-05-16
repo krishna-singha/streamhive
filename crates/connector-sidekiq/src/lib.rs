@@ -1,13 +1,13 @@
 use async_trait::async_trait;
 use connector_sdk::{
-    BrowseCapability, BrowseMode, BrowseQuery, Browser, CapabilitySet, ConfigEntry, ConfigField,
-    ConfigSchema, ConnectionInfo, Connector, ConnectorConfig, ConnectorFactory, ConnectorMetadata,
-    FailedItem, FailedPage, FailureStore, FailureStoreInfo, FieldKind, FilterCapability,
-    ItemOutcome, ItemResult, Message, MessagePage, MessagePosition, MessageRef, NewMessage, Page,
-    PageRequest, PublishResult, Publisher, Resource, ResourceDelete, ResourceDetails,
-    ResourceDiscovery, ResourceId, ResourceKind, ResourcePage, ResourcePurge, RetryOptions,
-    Secrets, StartPointKind, TailCapability, TailEvent, TailHandle, TailMode, TailOptions, Tailer,
-    Topology, TopologyProvider,
+    BrowseCapability, BrowseMode, BrowseQuery, Browser, CapabilitySet, CompiledTailFilter,
+    ConfigEntry, ConfigField, ConfigSchema, ConnectionInfo, Connector, ConnectorConfig,
+    ConnectorFactory, ConnectorMetadata, FailedItem, FailedPage, FailureStore, FailureStoreInfo,
+    FieldKind, FilterCapability, ItemOutcome, ItemResult, Message, MessagePage, MessagePosition,
+    MessageRef, NewMessage, Page, PageRequest, PublishResult, Publisher, Resource, ResourceDelete,
+    ResourceDetails, ResourceDiscovery, ResourceId, ResourceKind, ResourcePage, ResourcePurge,
+    RetryOptions, Secrets, StartPointKind, TailCapability, TailEvent, TailHandle, TailMode,
+    TailOptions, Tailer, Topology, TopologyProvider,
 };
 use redis::Value;
 use redis_core::{value_to_string, RedisConfig, RedisCore};
@@ -621,6 +621,11 @@ impl Browser for SidekiqConnector {
                         .and_then(|j| j.as_str())
                         .map(String::from)
                         .unwrap_or_else(|| idx.to_string());
+                    let ts = parsed
+                        .get("enqueued_at")
+                        .or_else(|| parsed.get("created_at"))
+                        .and_then(|v| v.as_f64())
+                        .map(|s| (s * 1000.0) as i64);
                     items.push(Message {
                         id: Some(jid.clone()),
                         key: parsed
@@ -629,7 +634,7 @@ impl Browser for SidekiqConnector {
                             .map(|s| s.as_bytes().to_vec()),
                         headers: vec![],
                         payload: raw.into_bytes(),
-                        timestamp: None,
+                        timestamp: ts,
                         position: Some(MessagePosition::Opaque { value: jid }),
                         metadata: BTreeMap::new(),
                     });
@@ -656,8 +661,9 @@ impl Tailer for SidekiqConnector {
     async fn start(
         &self,
         source: &ResourceId,
-        _options: TailOptions,
+        options: TailOptions,
     ) -> connector_sdk::Result<TailHandle> {
+        let compiled = CompiledTailFilter::compile(options.filter)?;
         let (tx, rx) = mpsc::channel(64);
         let cancel = CancellationToken::new();
         let cancel_clone = cancel.clone();
@@ -665,7 +671,8 @@ impl Tailer for SidekiqConnector {
         let key = self.k(&format!("queue:{}", source.as_str()));
 
         tokio::spawn(async move {
-            let mut interval = tokio::time::interval(Duration::from_secs(2));
+            let mut interval = tokio::time::interval(Duration::from_millis(200));
+            let mut seen = std::collections::HashSet::new();
             loop {
                 tokio::select! {
                     _ = cancel_clone.cancelled() => {
@@ -674,21 +681,45 @@ impl Tailer for SidekiqConnector {
                     }
                     _ = interval.tick() => {
                         let mut cmd = redis::cmd("LRANGE");
-                        cmd.arg(&key).arg(0).arg(24);
+                        cmd.arg(&key).arg(0).arg(49);
                         if let Ok(Value::Array(arr)) = core.query_value(&cmd).await {
-                            let msgs: Vec<Message> = arr
-                                .into_iter()
-                                .filter_map(|v| value_to_string(&v))
-                                .map(|raw| Message {
-                                    id: None,
-                                    key: None,
+                            let mut msgs = Vec::new();
+                            for v in arr {
+                                let Some(raw) = value_to_string(&v) else { continue };
+                                let parsed: serde_json::Value =
+                                    serde_json::from_str(&raw).unwrap_or(serde_json::Value::Null);
+                                let jid = parsed
+                                    .get("jid")
+                                    .and_then(|j| j.as_str())
+                                    .map(String::from)
+                                    .unwrap_or_else(|| raw.clone());
+                                if !seen.insert(jid.clone()) {
+                                    continue;
+                                }
+                                let ts = parsed
+                                    .get("enqueued_at")
+                                    .or_else(|| parsed.get("created_at"))
+                                    .and_then(|t| t.as_f64())
+                                    .map(|s| (s * 1000.0) as i64);
+                                let msg = Message {
+                                    id: Some(jid.clone()),
+                                    key: parsed
+                                        .get("class")
+                                        .and_then(|c| c.as_str())
+                                        .map(|s| s.as_bytes().to_vec()),
                                     headers: vec![],
                                     payload: raw.into_bytes(),
-                                    timestamp: None,
-                                    position: None,
+                                    timestamp: ts,
+                                    position: Some(MessagePosition::Opaque { value: jid }),
                                     metadata: BTreeMap::new(),
-                                })
-                                .collect();
+                                };
+                                if compiled.matches(&msg) {
+                                    msgs.push(msg);
+                                }
+                            }
+                            if seen.len() > 2000 {
+                                seen.clear();
+                            }
                             if !msgs.is_empty() && tx.send(TailEvent::Messages { messages: msgs, dropped: 0 }).await.is_err() {
                                 break;
                             }
