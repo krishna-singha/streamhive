@@ -393,6 +393,40 @@ export function ResourcesTab({ session }: { session: ConnectedSessionInfo }) {
                     value: String(details.attributes.size),
                   });
                 }
+                if (details.attributes?.latency != null) {
+                  statCards.push({
+                    label: "Queue Latency",
+                    value: String(details.attributes.latency),
+                  });
+                }
+                if (details.attributes?.scheduled != null) {
+                  statCards.push({
+                    label: "Scheduled",
+                    value: String(details.attributes.scheduled),
+                  });
+                }
+                if (details.attributes?.retries != null) {
+                  const r = Number(details.attributes.retries);
+                  statCards.push({
+                    label: "Retries",
+                    value: String(r),
+                    color: r > 0 ? "#fcd34d" : "#86efac",
+                  });
+                }
+                if (details.attributes?.dead != null) {
+                  const d = Number(details.attributes.dead);
+                  statCards.push({
+                    label: "Dead Jobs",
+                    value: String(d),
+                    color: d > 0 ? "#fca5a5" : "#86efac",
+                  });
+                }
+                if (details.attributes?.workers != null) {
+                  statCards.push({
+                    label: "Workers",
+                    value: String(details.attributes.workers),
+                  });
+                }
                 if (details.attributes?.length != null) {
                   statCards.push({
                     label: "Entries",
@@ -547,6 +581,11 @@ export function ResourcesTab({ session }: { session: ConnectedSessionInfo }) {
                   "subject",
                   "backing_streams",
                   "size",
+                  "latency",
+                  "scheduled",
+                  "retries",
+                  "dead",
+                  "workers",
                 ]);
                 const extraAttrs = Object.fromEntries(
                   Object.entries(details.attributes).filter(([k]) => !cardKeys.has(k))

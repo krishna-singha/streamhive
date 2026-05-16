@@ -358,12 +358,88 @@ impl ResourceDiscovery for SidekiqConnector {
 
     async fn describe(&self, id: &ResourceId) -> connector_sdk::Result<ResourceDetails> {
         let q = id.as_str();
+        let queue_key = self.k(&format!("queue:{q}"));
         let mut cmd = redis::cmd("LLEN");
-        cmd.arg(self.k(&format!("queue:{q}")));
+        cmd.arg(&queue_key);
         let len = match self.core.query_value(&cmd).await {
             Ok(Value::Int(i)) => i,
             _ => 0,
         };
+
+        // Compute queue latency from oldest job (tail of Sidekiq's FIFO list)
+        let mut tail_cmd = redis::cmd("LINDEX");
+        tail_cmd.arg(&queue_key).arg(-1);
+        let mut latency_sec: Option<f64> = None;
+        if let Ok(v) = self.core.query_value(&tail_cmd).await {
+            if let Some(raw) = value_to_string(&v) {
+                if let Ok(job) = serde_json::from_str::<serde_json::Value>(&raw) {
+                    if let Some(enq) = job.get("enqueued_at").and_then(|x| x.as_f64()) {
+                        let now_sec = SystemTime::now()
+                            .duration_since(UNIX_EPOCH)
+                            .unwrap_or_default()
+                            .as_secs_f64();
+                        latency_sec = Some((now_sec - enq).max(0.0));
+                    }
+                }
+            }
+        }
+
+        let count_for_queue = |zset: &str| {
+            let key = self.k(zset);
+            let q_name = q.to_string();
+            let core = self.core.clone();
+            async move {
+                let mut zcmd = redis::cmd("ZRANGE");
+                zcmd.arg(&key).arg(0).arg(199);
+                let mut count = 0usize;
+                if let Ok(Value::Array(items)) = core.query_value(&zcmd).await {
+                    for it in items {
+                        if let Some(raw) = value_to_string(&it) {
+                            if let Ok(job) = serde_json::from_str::<serde_json::Value>(&raw) {
+                                if job.get("queue").and_then(|v| v.as_str()) == Some(q_name.as_str()) {
+                                    count += 1;
+                                }
+                            }
+                        }
+                    }
+                }
+                count
+            }
+        };
+
+        let scheduled_q = count_for_queue("schedule").await;
+        let retries_q = count_for_queue("retry").await;
+        let dead_q = count_for_queue("dead").await;
+
+        let mut workers_q = 0usize;
+        let mut proc_cmd = redis::cmd("SMEMBERS");
+        proc_cmd.arg(self.k("processes"));
+        if let Ok(Value::Array(procs)) = self.core.query_value(&proc_cmd).await {
+            for p_val in procs {
+                if let Some(proc_id) = value_to_string(&p_val) {
+                    let mut hcmd = redis::cmd("HGET");
+                    hcmd.arg(self.k(&proc_id)).arg("info");
+                    if let Ok(v) = self.core.query_value(&hcmd).await {
+                        if let Some(raw) = value_to_string(&v) {
+                            if let Ok(info) = serde_json::from_str::<serde_json::Value>(&raw) {
+                                if info
+                                    .get("queues")
+                                    .and_then(|x| x.as_array())
+                                    .map(|arr| arr.iter().any(|x| x.as_str() == Some(q)))
+                                    .unwrap_or(false)
+                                {
+                                    workers_q += 1;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        let latency_str = latency_sec
+            .map(|s| format!("{s:.2}s"))
+            .unwrap_or_else(|| "0.00s".into());
         let configs = vec![
             ConfigEntry {
                 name: "queue".into(),
@@ -375,6 +451,41 @@ impl ResourceDiscovery for SidekiqConnector {
             ConfigEntry {
                 name: "waiting_jobs".into(),
                 value: Some(len.to_string()),
+                source: "sidekiq".into(),
+                is_read_only: true,
+                is_sensitive: false,
+            },
+            ConfigEntry {
+                name: "latency".into(),
+                value: Some(latency_str.clone()),
+                source: "sidekiq".into(),
+                is_read_only: true,
+                is_sensitive: false,
+            },
+            ConfigEntry {
+                name: "scheduled".into(),
+                value: Some(scheduled_q.to_string()),
+                source: "sidekiq".into(),
+                is_read_only: true,
+                is_sensitive: false,
+            },
+            ConfigEntry {
+                name: "retries".into(),
+                value: Some(retries_q.to_string()),
+                source: "sidekiq".into(),
+                is_read_only: true,
+                is_sensitive: false,
+            },
+            ConfigEntry {
+                name: "dead".into(),
+                value: Some(dead_q.to_string()),
+                source: "sidekiq".into(),
+                is_read_only: true,
+                is_sensitive: false,
+            },
+            ConfigEntry {
+                name: "worker_processes".into(),
+                value: Some(workers_q.to_string()),
                 source: "sidekiq".into(),
                 is_read_only: true,
                 is_sensitive: false,
@@ -395,7 +506,14 @@ impl ResourceDiscovery for SidekiqConnector {
                 parent: None,
                 metadata: BTreeMap::from([("size".into(), serde_json::json!(len))]),
             },
-            attributes: BTreeMap::from([("size".into(), serde_json::json!(len))]),
+            attributes: BTreeMap::from([
+                ("size".into(), serde_json::json!(len)),
+                ("latency".into(), serde_json::json!(latency_str)),
+                ("scheduled".into(), serde_json::json!(scheduled_q)),
+                ("retries".into(), serde_json::json!(retries_q)),
+                ("dead".into(), serde_json::json!(dead_q)),
+                ("workers".into(), serde_json::json!(workers_q)),
+            ]),
             children: vec![],
             configs,
         })
