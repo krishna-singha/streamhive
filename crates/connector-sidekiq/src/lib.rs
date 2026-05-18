@@ -16,7 +16,11 @@ use std::{
     sync::Arc,
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
-use tokio::sync::mpsc;
+use tokio::{
+    io::{AsyncBufReadExt, AsyncWriteExt, BufReader},
+    net::TcpStream,
+    sync::mpsc,
+};
 use tokio_util::sync::CancellationToken;
 
 pub struct SidekiqConnectorFactory;
@@ -655,7 +659,7 @@ impl Browser for SidekiqConnector {
 #[async_trait]
 impl Tailer for SidekiqConnector {
     fn tail_mode(&self) -> TailMode {
-        TailMode::PollingSnapshot
+        TailMode::ReadOnly
     }
 
     fn supported_start_points(&self) -> Vec<StartPointKind> {
@@ -673,10 +677,118 @@ impl Tailer for SidekiqConnector {
         let cancel_clone = cancel.clone();
         let core = self.core.clone();
         let key = self.k(&format!("queue:{}", source.as_str()));
+        let cfg = self.core.config.clone();
 
         tokio::spawn(async move {
-            let mut interval = tokio::time::interval(Duration::from_millis(200));
             let mut seen = std::collections::HashSet::new();
+            let make_msg = |raw: String| -> (String, Message) {
+                let parsed: serde_json::Value =
+                    serde_json::from_str(&raw).unwrap_or(serde_json::Value::Null);
+                let jid = parsed
+                    .get("jid")
+                    .and_then(|j| j.as_str())
+                    .map(String::from)
+                    .unwrap_or_else(|| raw.clone());
+                let ts = parsed
+                    .get("enqueued_at")
+                    .or_else(|| parsed.get("created_at"))
+                    .and_then(|t| t.as_f64())
+                    .map(|s| (s * 1000.0) as i64);
+                let msg = Message {
+                    id: Some(jid.clone()),
+                    key: parsed
+                        .get("class")
+                        .and_then(|c| c.as_str())
+                        .map(|s| s.as_bytes().to_vec()),
+                    headers: vec![],
+                    payload: raw.into_bytes(),
+                    timestamp: ts,
+                    position: Some(MessagePosition::Opaque { value: jid.clone() }),
+                    metadata: BTreeMap::new(),
+                };
+                (jid, msg)
+            };
+
+            // Try non-destructive Redis MONITOR stream first so we observe every LPUSH/RPUSH
+            // even when Sidekiq workers pop jobs in <1ms.
+            if !cfg.tls {
+                if let Some(ep) = cfg.endpoints.first() {
+                    if let Ok(stream) = TcpStream::connect(ep).await {
+                        let (reader, mut writer) = stream.into_split();
+                        let mut lines = BufReader::new(reader).lines();
+                        let mut ok = true;
+
+                        if let Some(ref pass) = cfg.password {
+                            let auth_cmd = if let Some(ref user) = cfg.username {
+                                format!(
+                                    "*3\r\n$4\r\nAUTH\r\n${}\r\n{}\r\n${}\r\n{}\r\n",
+                                    user.len(),
+                                    user,
+                                    pass.len(),
+                                    pass
+                                )
+                            } else {
+                                format!("*2\r\n$4\r\nAUTH\r\n${}\r\n{}\r\n", pass.len(), pass)
+                            };
+                            if writer.write_all(auth_cmd.as_bytes()).await.is_err()
+                                || !matches!(lines.next_line().await, Ok(Some(l)) if l.starts_with("+OK"))
+                            {
+                                ok = false;
+                            }
+                        }
+
+                        if ok && cfg.database != 0 {
+                            let db = cfg.database.to_string();
+                            let sel = format!("*2\r\n$6\r\nSELECT\r\n${}\r\n{}\r\n", db.len(), db);
+                            if writer.write_all(sel.as_bytes()).await.is_err()
+                                || !matches!(lines.next_line().await, Ok(Some(l)) if l.starts_with("+OK"))
+                            {
+                                ok = false;
+                            }
+                        }
+
+                        if ok
+                            && writer.write_all(b"*1\r\n$7\r\nMONITOR\r\n").await.is_ok()
+                            && matches!(lines.next_line().await, Ok(Some(l)) if l.starts_with("+OK"))
+                        {
+                            loop {
+                                tokio::select! {
+                                    _ = cancel_clone.cancelled() => {
+                                        let _ = tx.send(TailEvent::Ended { reason: "Cancelled".into() }).await;
+                                        return;
+                                    }
+                                    res = lines.next_line() => {
+                                        match res {
+                                            Ok(Some(line)) => {
+                                                let payloads = parse_monitor_push_line(&line, &key);
+                                                let mut msgs = Vec::new();
+                                                for raw in payloads {
+                                                    let (jid, msg) = make_msg(raw);
+                                                    if seen.insert(jid) && compiled.matches(&msg) {
+                                                        msgs.push(msg);
+                                                    }
+                                                }
+                                                if seen.len() > 2000 {
+                                                    seen.clear();
+                                                }
+                                                if !msgs.is_empty()
+                                                    && tx.send(TailEvent::Messages { messages: msgs, dropped: 0 }).await.is_err()
+                                                {
+                                                    return;
+                                                }
+                                            }
+                                            _ => break,
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            // Fallback: 200ms LRANGE polling snapshot if MONITOR is unavailable
+            let mut interval = tokio::time::interval(Duration::from_millis(200));
             loop {
                 tokio::select! {
                     _ = cancel_clone.cancelled() => {
@@ -690,34 +802,8 @@ impl Tailer for SidekiqConnector {
                             let mut msgs = Vec::new();
                             for v in arr {
                                 let Some(raw) = value_to_string(&v) else { continue };
-                                let parsed: serde_json::Value =
-                                    serde_json::from_str(&raw).unwrap_or(serde_json::Value::Null);
-                                let jid = parsed
-                                    .get("jid")
-                                    .and_then(|j| j.as_str())
-                                    .map(String::from)
-                                    .unwrap_or_else(|| raw.clone());
-                                if !seen.insert(jid.clone()) {
-                                    continue;
-                                }
-                                let ts = parsed
-                                    .get("enqueued_at")
-                                    .or_else(|| parsed.get("created_at"))
-                                    .and_then(|t| t.as_f64())
-                                    .map(|s| (s * 1000.0) as i64);
-                                let msg = Message {
-                                    id: Some(jid.clone()),
-                                    key: parsed
-                                        .get("class")
-                                        .and_then(|c| c.as_str())
-                                        .map(|s| s.as_bytes().to_vec()),
-                                    headers: vec![],
-                                    payload: raw.into_bytes(),
-                                    timestamp: ts,
-                                    position: Some(MessagePosition::Opaque { value: jid }),
-                                    metadata: BTreeMap::new(),
-                                };
-                                if compiled.matches(&msg) {
+                                let (jid, msg) = make_msg(raw);
+                                if seen.insert(jid) && compiled.matches(&msg) {
                                     msgs.push(msg);
                                 }
                             }
@@ -870,5 +956,62 @@ impl FailureStore for SidekiqConnector {
 impl TopologyProvider for SidekiqConnector {
     async fn topology(&self) -> connector_sdk::Result<Topology> {
         self.core.discover_topology().await
+    }
+}
+
+fn parse_monitor_push_line(line: &str, queue_key: &str) -> Vec<String> {
+    let Some(pos) = line.find("] ") else {
+        return Vec::new();
+    };
+    let rest = &line[pos + 2..];
+    let mut tokens = Vec::new();
+    let mut chars = rest.chars().peekable();
+    while let Some(c) = chars.next() {
+        if c == '"' {
+            let mut s = String::new();
+            while let Some(nc) = chars.next() {
+                if nc == '\\' {
+                    if let Some(esc) = chars.next() {
+                        match esc {
+                            'n' => s.push('\n'),
+                            'r' => s.push('\r'),
+                            't' => s.push('\t'),
+                            '"' => s.push('"'),
+                            '\\' => s.push('\\'),
+                            other => {
+                                s.push('\\');
+                                s.push(other);
+                            }
+                        }
+                    }
+                } else if nc == '"' {
+                    break;
+                } else {
+                    s.push(nc);
+                }
+            }
+            tokens.push(s);
+        }
+    }
+    if tokens.len() >= 3 {
+        let cmd = tokens[0].to_ascii_lowercase();
+        if (cmd == "lpush" || cmd == "rpush" || cmd == "lpushx" || cmd == "rpushx")
+            && tokens[1] == queue_key
+        {
+            return tokens.into_iter().skip(2).collect();
+        }
+    }
+    Vec::new()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::parse_monitor_push_line;
+
+    #[test]
+    fn parses_sidekiq_lpush_monitor_line() {
+        let line = r#"+1796172500.123 [0 127.0.0.1:5000] "LPUSH" "queue:broker-events" "{\"class\":\"DemoJob\",\"jid\":\"abc123\"}""#;
+        let out = parse_monitor_push_line(line, "queue:broker-events");
+        assert_eq!(out, vec![r#"{"class":"DemoJob","jid":"abc123"}"#]);
     }
 }
