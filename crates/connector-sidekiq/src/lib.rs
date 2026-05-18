@@ -382,11 +382,12 @@ impl ResourceDiscovery for SidekiqConnector {
             if let Some(raw) = value_to_string(&v) {
                 if let Ok(job) = serde_json::from_str::<serde_json::Value>(&raw) {
                     if let Some(enq) = job.get("enqueued_at").and_then(|x| x.as_f64()) {
-                        let now_sec = SystemTime::now()
+                        let now_ms = SystemTime::now()
                             .duration_since(UNIX_EPOCH)
                             .unwrap_or_default()
-                            .as_secs_f64();
-                        latency_sec = Some((now_sec - enq).max(0.0));
+                            .as_millis() as i64;
+                        let enq_ms = sidekiq_ts_to_ms(enq);
+                        latency_sec = Some(((now_ms - enq_ms).max(0) as f64) / 1000.0);
                     }
                 }
             }
@@ -633,7 +634,7 @@ impl Browser for SidekiqConnector {
                         .get("enqueued_at")
                         .or_else(|| parsed.get("created_at"))
                         .and_then(|v| v.as_f64())
-                        .map(|s| (s * 1000.0) as i64);
+                        .map(sidekiq_ts_to_ms);
                     items.push(Message {
                         id: Some(jid.clone()),
                         key: parsed
@@ -693,7 +694,7 @@ impl Tailer for SidekiqConnector {
                     .get("enqueued_at")
                     .or_else(|| parsed.get("created_at"))
                     .and_then(|t| t.as_f64())
-                    .map(|s| (s * 1000.0) as i64);
+                    .map(sidekiq_ts_to_ms);
                 let msg = Message {
                     id: Some(jid.clone()),
                     key: parsed
@@ -956,6 +957,14 @@ impl FailureStore for SidekiqConnector {
 impl TopologyProvider for SidekiqConnector {
     async fn topology(&self) -> connector_sdk::Result<Topology> {
         self.core.discover_topology().await
+    }
+}
+
+fn sidekiq_ts_to_ms(v: f64) -> i64 {
+    if v >= 1e12 {
+        v as i64
+    } else {
+        (v * 1000.0) as i64
     }
 }
 
