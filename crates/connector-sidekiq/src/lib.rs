@@ -179,6 +179,7 @@ impl Connector for SidekiqConnector {
                 if let Ok(Value::Array(kvs)) = self.core.query_value(&hcmd).await {
                     let mut info_json = String::new();
                     let mut busy = String::from("0");
+                    let mut hash_concurrency = String::new();
                     for pair in kvs.chunks_exact(2) {
                         let Some(k) = value_to_string(&pair[0]) else { continue };
                         let v = value_to_string(&pair[1]).unwrap_or_default();
@@ -186,6 +187,8 @@ impl Connector for SidekiqConnector {
                             info_json = v;
                         } else if k == "busy" {
                             busy = v;
+                        } else if k == "concurrency" {
+                            hash_concurrency = v;
                         }
                     }
                     let parsed: serde_json::Value =
@@ -199,6 +202,7 @@ impl Connector for SidekiqConnector {
                         .get("concurrency")
                         .and_then(|v| v.as_u64())
                         .map(|n| n.to_string())
+                        .or_else(|| (!hash_concurrency.is_empty()).then_some(hash_concurrency))
                         .unwrap_or_else(|| "—".into());
                     let q_list = parsed
                         .get("queues")
