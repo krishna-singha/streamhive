@@ -20,7 +20,12 @@ export function MessagesTab({ session }: { session: ConnectedSessionInfo }) {
     const dlq = [".dlq", "-dlq", "_dlq", ".dead", "-dead", ".dlt"].some((sfx) =>
       lower.endsWith(sfx)
     );
-    return !internal && !dlq && r.kind !== "exchange";
+    return (
+      !internal &&
+      !dlq &&
+      r.kind !== "exchange" &&
+      !(session.metadata.kind === "pubsub" && r.kind === "topic")
+    );
   });
   const effectiveResourceId =
     (selectedResourceId && resources.some((r) => r.id === selectedResourceId)

@@ -90,6 +90,7 @@ export function ResourcesTab({ session }: { session: ConnectedSessionInfo }) {
   const [createExchangeType, setCreateExchangeType] = useState("topic");
   const [createPartitions, setCreatePartitions] = useState(1);
   const [createSubjects, setCreateSubjects] = useState("");
+  const [createPubSubTopic, setCreatePubSubTopic] = useState("");
   const [creating, setCreating] = useState(false);
 
   const resources = resourcesByConn[session.connection_id] ?? [];
@@ -243,7 +244,8 @@ export function ResourcesTab({ session }: { session: ConnectedSessionInfo }) {
               </button>
               {session.capabilities.browse &&
                 details.resource.kind !== "exchange" &&
-                details.resource.kind !== "subject" && (
+                details.resource.kind !== "subject" &&
+                !(session.metadata.kind === "pubsub" && details.resource.kind === "topic") && (
                 <button
                   className="btn btn-primary"
                   onClick={() => {
@@ -385,6 +387,30 @@ export function ResourcesTab({ session }: { session: ConnectedSessionInfo }) {
                   statCards.push({
                     label: "Backing Streams",
                     value: String(details.attributes.backing_streams),
+                  });
+                }
+                if (details.attributes?.source_topic != null) {
+                  statCards.push({
+                    label: "Source Topic",
+                    value: String(details.attributes.source_topic),
+                  });
+                }
+                if (details.attributes?.ack_deadline_secs != null) {
+                  statCards.push({
+                    label: "Ack Deadline",
+                    value: `${details.attributes.ack_deadline_secs}s`,
+                  });
+                }
+                if (details.attributes?.retain_acked != null) {
+                  statCards.push({
+                    label: "Retain Acked",
+                    value: details.attributes.retain_acked ? "yes" : "no",
+                  });
+                }
+                if (details.attributes?.linked_subscriptions != null) {
+                  statCards.push({
+                    label: "Subscriptions",
+                    value: String(details.attributes.linked_subscriptions),
                   });
                 }
                 if (details.attributes?.size != null) {
@@ -586,6 +612,10 @@ export function ResourcesTab({ session }: { session: ConnectedSessionInfo }) {
                   "retries",
                   "dead",
                   "workers",
+                  "source_topic",
+                  "ack_deadline_secs",
+                  "retain_acked",
+                  "linked_subscriptions",
                 ]);
                 const extraAttrs = Object.fromEntries(
                   Object.entries(details.attributes).filter(([k]) => !cardKeys.has(k))
@@ -885,7 +915,8 @@ export function ResourcesTab({ session }: { session: ConnectedSessionInfo }) {
             const internal = isInternal(r);
             const isExchange = r.kind === "exchange";
             const isSubject = r.kind === "subject";
-            const noBrowseOrMutate = isExchange || isSubject;
+            const isPubSubTopic = session.metadata.kind === "pubsub" && r.kind === "topic";
+            const noBrowseOrMutate = isExchange || isSubject || isPubSubTopic;
             return (
               <tr
                 key={r.id}
@@ -1172,6 +1203,28 @@ export function ResourcesTab({ session }: { session: ConnectedSessionInfo }) {
                 </div>
               )}
 
+              {session.metadata.kind === "pubsub" && (
+                <div>
+                  <div className="field-label">Resource Kind</div>
+                  <div className="seg-control">
+                    <button
+                      type="button"
+                      className={`seg-btn ${createKind === "topic" ? "active" : ""}`}
+                      onClick={() => setCreateKind("topic")}
+                    >
+                      Topic
+                    </button>
+                    <button
+                      type="button"
+                      className={`seg-btn ${createKind === "subscription" ? "active" : ""}`}
+                      onClick={() => setCreateKind("subscription")}
+                    >
+                      Subscription
+                    </button>
+                  </div>
+                </div>
+              )}
+
               <label>
                 <div className="field-label">Name</div>
                 <input
@@ -1239,6 +1292,19 @@ export function ResourcesTab({ session }: { session: ConnectedSessionInfo }) {
                 </label>
               )}
 
+              {session.metadata.kind === "pubsub" && createKind === "subscription" && (
+                <label>
+                  <div className="field-label">Source Topic Name</div>
+                  <input
+                    className="input mono"
+                    style={{ width: "100%" }}
+                    placeholder="e.g. orders"
+                    value={createPubSubTopic}
+                    onChange={(e) => setCreatePubSubTopic(e.target.value)}
+                  />
+                </label>
+              )}
+
               <div style={{ display: "flex", justifyContent: "flex-end", gap: 8, marginTop: 6 }}>
                 <button className="btn" onClick={() => setShowCreate(false)}>
                   Cancel
@@ -1263,7 +1329,9 @@ export function ResourcesTab({ session }: { session: ConnectedSessionInfo }) {
                                     .map((s) => s.trim())
                                     .filter(Boolean),
                                 }
-                              : {};
+                              : session.metadata.kind === "pubsub" && createKind === "subscription"
+                                ? { topic: createPubSubTopic.trim() }
+                                : {};
                       await api.createResource(session.connection_id, {
                         kind: createKind,
                         name: createName.trim(),

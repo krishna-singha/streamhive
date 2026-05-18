@@ -2,13 +2,13 @@ use async_trait::async_trait;
 use base64::{engine::general_purpose::STANDARD as B64, Engine as _};
 use connector_sdk::{
     BrowseCapability, BrowseMode, BrowseQuery, Browser, CapabilitySet, CompiledTailFilter,
-    ConfigField, ConfigSchema, ConnectionInfo, Connector, ConnectorConfig, ConnectorError,
-    ConnectorErrorKind, ConnectorFactory, ConnectorMetadata, CreateResource, FieldKind,
-    FilterCapability, Health, Message, MessagePage, MessagePosition, NewMessage, NodeRole, Page,
-    PageRequest, PublishResult, Publisher, Resource, ResourceCreate, ResourceDelete,
-    ResourceDetails, ResourceDiscovery, ResourceId, ResourceKind, ResourcePage, Secrets,
-    StartPointKind, TailCapability, TailEvent, TailHandle, TailMode, TailOptions, Tailer,
-    Topology, TopologyKind, TopologyNode, TopologyProvider,
+    ConfigEntry, ConfigField, ConfigSchema, ConnectionInfo, Connector, ConnectorConfig,
+    ConnectorError, ConnectorErrorKind, ConnectorFactory, ConnectorMetadata, CreateResource,
+    FieldKind, FilterCapability, Header, Health, Message, MessagePage, MessagePosition, NewMessage,
+    NodeRole, Page, PageRequest, PublishResult, Publisher, Resource, ResourceCreate,
+    ResourceDelete, ResourceDetails, ResourceDiscovery, ResourceId, ResourceKind, ResourcePage,
+    ResourcePurge, Secrets, StartPointKind, TailCapability, TailEvent, TailHandle, TailMode,
+    TailOptions, Tailer, Topology, TopologyKind, TopologyNode, TopologyProvider,
 };
 use serde::Deserialize;
 use std::{collections::BTreeMap, sync::Arc, time::Duration};
@@ -167,6 +167,10 @@ struct PubSubMsg {
     message_id: Option<String>,
     #[serde(default)]
     data: String,
+    #[serde(default)]
+    attributes: BTreeMap<String, String>,
+    #[serde(rename = "publishTime", default)]
+    publish_time: Option<String>,
 }
 
 #[async_trait]
@@ -185,7 +189,7 @@ impl Connector for PubSubConnector {
             resource_create: true,
             resource_update: false,
             resource_delete: true,
-            resource_purge: false,
+            resource_purge: true,
             publish: true,
             browse: Some(BrowseCapability {
                 mode: BrowseMode::ReceiveAffectsDelivery,
@@ -314,6 +318,9 @@ impl Connector for PubSubConnector {
     fn as_resource_delete(&self) -> Option<&dyn ResourceDelete> {
         Some(self)
     }
+    fn as_resource_purge(&self) -> Option<&dyn ResourcePurge> {
+        Some(self)
+    }
     fn as_publisher(&self) -> Option<&dyn Publisher> {
         Some(self)
     }
@@ -391,10 +398,94 @@ impl ResourceDiscovery for PubSubConnector {
 
     async fn describe(&self, id: &ResourceId) -> connector_sdk::Result<ResourceDetails> {
         let short = id.as_str().rsplit('/').next().unwrap_or(id.as_str());
+        let is_sub = id.as_str().contains("/subscriptions/");
+        let mk_cfg = |name: &str, value: String, source: &str| ConfigEntry {
+            name: name.into(),
+            value: Some(value),
+            source: source.into(),
+            is_read_only: true,
+            is_sensitive: false,
+        };
+
+        let mut attributes = BTreeMap::new();
+        let mut configs = Vec::new();
+        let mut children = Vec::new();
+
+        if let Ok(resp) = self.apply_auth(self.http.get(self.url(id.as_str()))).send().await {
+            if let Ok(v) = resp.json::<serde_json::Value>().await {
+                if is_sub {
+                    if let Some(topic) = v.get("topic").and_then(|x| x.as_str()) {
+                        let t_short = topic.rsplit('/').next().unwrap_or(topic).to_string();
+                        attributes.insert("source_topic".into(), serde_json::json!(t_short));
+                        configs.push(mk_cfg("topic", topic.to_string(), "subscription"));
+                    }
+                    if let Some(ack) = v.get("ackDeadlineSeconds").and_then(|x| x.as_u64()) {
+                        attributes.insert("ack_deadline_secs".into(), serde_json::json!(ack));
+                        configs.push(mk_cfg("ackDeadlineSeconds", ack.to_string(), "subscription"));
+                    }
+                    if let Some(ret) = v.get("retainAckedMessages").and_then(|x| x.as_bool()) {
+                        attributes.insert("retain_acked".into(), serde_json::json!(ret));
+                        configs.push(mk_cfg("retainAckedMessages", ret.to_string(), "subscription"));
+                    }
+                    if let Some(dur) = v.get("messageRetentionDuration").and_then(|x| x.as_str()) {
+                        configs.push(mk_cfg("messageRetentionDuration", dur.to_string(), "subscription"));
+                    }
+                    if let Some(ord) = v.get("enableMessageOrdering").and_then(|x| x.as_bool()) {
+                        configs.push(mk_cfg("enableMessageOrdering", ord.to_string(), "subscription"));
+                    }
+                    if let Some(flt) = v.get("filter").and_then(|x| x.as_str()).filter(|s| !s.is_empty()) {
+                        configs.push(mk_cfg("filter", flt.to_string(), "subscription"));
+                    }
+                    if let Some(dlq) = v.get("deadLetterPolicy") {
+                        if let Some(dlq_t) = dlq.get("deadLetterTopic").and_then(|x| x.as_str()) {
+                            configs.push(mk_cfg("deadLetterTopic", dlq_t.to_string(), "deadLetterPolicy"));
+                        }
+                        if let Some(max_a) = dlq.get("maxDeliveryAttempts").and_then(|x| x.as_u64()) {
+                            configs.push(mk_cfg("maxDeliveryAttempts", max_a.to_string(), "deadLetterPolicy"));
+                        }
+                    }
+                } else {
+                    if let Some(dur) = v.get("messageRetentionDuration").and_then(|x| x.as_str()) {
+                        configs.push(mk_cfg("messageRetentionDuration", dur.to_string(), "topic"));
+                    }
+                    if let Some(labels) = v.get("labels").and_then(|x| x.as_object()) {
+                        for (lk, lv) in labels {
+                            configs.push(mk_cfg(
+                                &format!("label.{lk}"),
+                                lv.as_str().map(String::from).unwrap_or_else(|| lv.to_string()),
+                                "label",
+                            ));
+                        }
+                    }
+                    let subs_url = self.url(&format!("{}/subscriptions", id.as_str()));
+                    if let Ok(sresp) = self.apply_auth(self.http.get(&subs_url)).send().await {
+                        if let Ok(sv) = sresp.json::<serde_json::Value>().await {
+                            if let Some(arr) = sv.get("subscriptions").and_then(|x| x.as_array()) {
+                                attributes.insert("linked_subscriptions".into(), serde_json::json!(arr.len()));
+                                for s in arr {
+                                    if let Some(full_s) = s.as_str() {
+                                        let s_short = full_s.rsplit('/').next().unwrap_or(full_s).to_string();
+                                        configs.push(mk_cfg("subscription", s_short.clone(), "linked"));
+                                        children.push(Resource {
+                                            id: ResourceId::new(full_s),
+                                            kind: ResourceKind::Subscription,
+                                            name: s_short,
+                                            parent: Some(id.clone()),
+                                            metadata: BTreeMap::new(),
+                                        });
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
         Ok(ResourceDetails {
             resource: Resource {
                 id: id.clone(),
-                kind: if id.as_str().contains("/subscriptions/") {
+                kind: if is_sub {
                     ResourceKind::Subscription
                 } else {
                     ResourceKind::Topic
@@ -403,9 +494,9 @@ impl ResourceDiscovery for PubSubConnector {
                 parent: None,
                 metadata: BTreeMap::new(),
             },
-            attributes: BTreeMap::new(),
-            children: vec![],
-            configs: vec![],
+            attributes,
+            children,
+            configs,
         })
     }
 }
@@ -413,6 +504,50 @@ impl ResourceDiscovery for PubSubConnector {
 #[async_trait]
 impl ResourceCreate for PubSubConnector {
     async fn create(&self, request: CreateResource) -> connector_sdk::Result<Resource> {
+        if request.kind == ResourceKind::Subscription {
+            let topic_raw = request
+                .options
+                .get("topic")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| {
+                    ConnectorError::new(
+                        ConnectorErrorKind::InvalidRequest,
+                        "Topic name is required to create a Pub/Sub subscription",
+                    )
+                })?;
+            let topic_full = if topic_raw.starts_with("projects/") {
+                topic_raw.to_string()
+            } else {
+                format!("projects/{}/topics/{topic_raw}", self.project_id)
+            };
+            let full = format!("projects/{}/subscriptions/{}", self.project_id, request.name);
+            let url = self.url(&full);
+            let resp = self
+                .apply_auth(
+                    self.http
+                        .put(&url)
+                        .json(&serde_json::json!({ "topic": topic_full })),
+                )
+                .send()
+                .await
+                .map_err(|e| ConnectorError::new(ConnectorErrorKind::Connection, e.to_string()))?;
+            if !resp.status().is_success() {
+                return Err(ConnectorError::new(
+                    ConnectorErrorKind::Broker,
+                    format!("Pub/Sub subscription create failed: HTTP {}", resp.status()),
+                ));
+            }
+            return Ok(Resource {
+                id: ResourceId::new(&full),
+                kind: ResourceKind::Subscription,
+                name: request.name,
+                parent: Some(ResourceId::new(&topic_full)),
+                metadata: BTreeMap::new(),
+            });
+        }
+
         let full = format!("projects/{}/topics/{}", self.project_id, request.name);
         let url = self.url(&full);
         let resp = self
@@ -444,6 +579,32 @@ impl ResourceDelete for PubSubConnector {
             .send()
             .await
             .map_err(|e| ConnectorError::new(ConnectorErrorKind::Connection, e.to_string()))?;
+        Ok(())
+    }
+}
+
+#[async_trait]
+impl ResourcePurge for PubSubConnector {
+    async fn purge(&self, id: &ResourceId) -> connector_sdk::Result<()> {
+        if !id.as_str().contains("/subscriptions/") {
+            return Err(ConnectorError::new(
+                ConnectorErrorKind::InvalidRequest,
+                "Only Pub/Sub subscriptions can be purged (seek to now)",
+            ));
+        }
+        let url = self.url(&format!("{}:seek", id.as_str()));
+        let now = chrono::Utc::now().to_rfc3339();
+        let resp = self
+            .apply_auth(self.http.post(&url).json(&serde_json::json!({ "time": now })))
+            .send()
+            .await
+            .map_err(|e| ConnectorError::new(ConnectorErrorKind::Connection, e.to_string()))?;
+        if !resp.status().is_success() {
+            return Err(ConnectorError::new(
+                ConnectorErrorKind::Broker,
+                format!("Pub/Sub seek purge failed: HTTP {}", resp.status()),
+            ));
+        }
         Ok(())
     }
 }
@@ -520,12 +681,27 @@ impl Browser for PubSubConnector {
             .map(|rm| {
                 let bytes = B64.decode(&rm.message.data).unwrap_or_default();
                 let id = rm.message.message_id;
+                let ts = rm
+                    .message
+                    .publish_time
+                    .as_deref()
+                    .and_then(|s| chrono::DateTime::parse_from_rfc3339(s).ok())
+                    .map(|dt| dt.timestamp_millis());
+                let headers = rm
+                    .message
+                    .attributes
+                    .into_iter()
+                    .map(|(k, v)| Header {
+                        key: k,
+                        value: v.into_bytes(),
+                    })
+                    .collect();
                 Message {
                     id: id.clone(),
                     key: None,
-                    headers: vec![],
+                    headers,
                     payload: bytes,
-                    timestamp: None,
+                    timestamp: ts,
                     position: id.map(|v| MessagePosition::Opaque { value: v }),
                     metadata: BTreeMap::from([("ackId".into(), serde_json::json!(rm.ack_id))]),
                 }
