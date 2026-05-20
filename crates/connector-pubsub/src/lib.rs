@@ -772,7 +772,7 @@ impl Browser for PubSubConnector {
             .apply_auth(
                 self.http
                     .post(&url)
-                    .json(&serde_json::json!({ "maxMessages": limit })),
+                    .json(&serde_json::json!({ "maxMessages": limit, "returnImmediately": true })),
             )
             .send()
             .await
@@ -782,6 +782,26 @@ impl Browser for PubSubConnector {
             .unwrap_or(PullResp {
                 received_messages: vec![],
             });
+
+        let ack_ids: Vec<String> = resp
+            .received_messages
+            .iter()
+            .map(|rm| rm.ack_id.clone())
+            .collect();
+
+        // Immediately reset ack deadline to 0 so browsing never consumes or hides messages
+        if !ack_ids.is_empty() {
+            let mod_url = self.url(&format!("{}:modifyAckDeadline", source.as_str()));
+            let _ = self
+                .apply_auth(
+                    self.http.post(&mod_url).json(&serde_json::json!({
+                        "ackIds": ack_ids,
+                        "ackDeadlineSeconds": 0
+                    })),
+                )
+                .send()
+                .await;
+        }
 
         let items = resp
             .received_messages
@@ -838,6 +858,33 @@ impl Tailer for PubSubConnector {
         options: TailOptions,
     ) -> connector_sdk::Result<TailHandle> {
         let compiled = CompiledTailFilter::compile(options.filter)?;
+
+        // Resolve topic whether user selected a Topic or a Subscription, so Live Tail
+        // always uses an isolated temporary subscription and never consumes from existing ones.
+        let topic_full = if source.as_str().contains("/subscriptions/") {
+            let sub_resp = self
+                .apply_auth(self.http.get(self.url(source.as_str())))
+                .send()
+                .await
+                .map_err(|e| ConnectorError::new(ConnectorErrorKind::Connection, e.to_string()))?;
+            let sub_json: serde_json::Value = sub_resp
+                .json()
+                .await
+                .map_err(|e| ConnectorError::new(ConnectorErrorKind::Broker, e.to_string()))?;
+            sub_json
+                .get("topic")
+                .and_then(|v| v.as_str())
+                .map(String::from)
+                .ok_or_else(|| {
+                    ConnectorError::new(
+                        ConnectorErrorKind::NotFound,
+                        "Could not resolve source topic for Pub/Sub subscription",
+                    )
+                })?
+        } else {
+            source.as_str().to_string()
+        };
+
         let temp_sub = format!(
             "projects/{}/subscriptions/streamhive-tail-{}",
             self.project_id,
@@ -848,7 +895,7 @@ impl Tailer for PubSubConnector {
             .apply_auth(
                 self.http
                     .put(&create_url)
-                    .json(&serde_json::json!({ "topic": source.as_str() })),
+                    .json(&serde_json::json!({ "topic": topic_full })),
             )
             .send()
             .await
@@ -875,7 +922,7 @@ impl Tailer for PubSubConnector {
                         let _ = tx.send(TailEvent::Ended { reason: "Cancelled".into() }).await;
                         break;
                     }
-                    res = me.apply_auth(me.http.post(&pull_url).json(&serde_json::json!({ "maxMessages": 50 }))).send() => {
+                    res = me.apply_auth(me.http.post(&pull_url).json(&serde_json::json!({ "maxMessages": 50, "returnImmediately": true }))).send() => {
                         if let Ok(r) = res {
                             if let Ok(pr) = r.json::<PullResp>().await {
                                 let mut ack_ids = Vec::new();
@@ -883,13 +930,29 @@ impl Tailer for PubSubConnector {
                                 for rm in pr.received_messages {
                                     ack_ids.push(rm.ack_id);
                                     let bytes = B64.decode(&rm.message.data).unwrap_or_default();
+                                    let id = rm.message.message_id;
+                                    let ts = rm
+                                        .message
+                                        .publish_time
+                                        .as_deref()
+                                        .and_then(|s| chrono::DateTime::parse_from_rfc3339(s).ok())
+                                        .map(|dt| dt.timestamp_millis());
+                                    let headers = rm
+                                        .message
+                                        .attributes
+                                        .into_iter()
+                                        .map(|(k, v)| Header {
+                                            key: k,
+                                            value: v.into_bytes(),
+                                        })
+                                        .collect();
                                     let m = Message {
-                                        id: rm.message.message_id,
+                                        id: id.clone(),
                                         key: None,
-                                        headers: vec![],
+                                        headers,
                                         payload: bytes,
-                                        timestamp: None,
-                                        position: None,
+                                        timestamp: ts,
+                                        position: id.map(|v| MessagePosition::Opaque { value: v }),
                                         metadata: BTreeMap::new(),
                                     };
                                     if compiled.matches(&m) {
@@ -904,7 +967,7 @@ impl Tailer for PubSubConnector {
                                 }
                             }
                         }
-                        tokio::time::sleep(Duration::from_millis(500)).await;
+                        tokio::time::sleep(Duration::from_millis(300)).await;
                     }
                 }
             }
