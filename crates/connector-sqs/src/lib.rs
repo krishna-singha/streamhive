@@ -481,6 +481,8 @@ impl Connector for SqsConnector {
         let mut dlq_policy_count = 0usize;
         let mut dlq_queues_count = 0usize;
         let mut dlq_messages_total = 0u64;
+        let mut long_poll_count = 0usize;
+        let mut encrypted_count = 0usize;
         let mut rows = Vec::new();
         let mut row_ids = Vec::new();
         let mut row_highlights = Vec::new();
@@ -522,6 +524,23 @@ impl Connector for SqsConnector {
             let del = get_u64("ApproximateNumberOfMessagesDelayed");
             let vis_timeout = get_u64("VisibilityTimeout");
             let retention_secs = get_u64("MessageRetentionPeriod");
+            let delay_secs = get_u64("DelaySeconds");
+            let wait_secs = get_u64("ReceiveMessageWaitTimeSeconds");
+            let max_size_bytes = get_u64("MaximumMessageSize");
+            let has_kms = attrs
+                .get("KmsMasterKeyId")
+                .and_then(|v| v.as_str())
+                .is_some_and(|s| !s.is_empty());
+            let has_sse_sqs = attrs
+                .get("SqsManagedSseEnabled")
+                .and_then(|v| v.as_str())
+                .is_some_and(|s| s.eq_ignore_ascii_case("true"));
+            if wait_secs > 0 {
+                long_poll_count += 1;
+            }
+            if has_kms || has_sse_sqs {
+                encrypted_count += 1;
+            }
             let arn = attrs.get("QueueArn").and_then(|v| v.as_str()).unwrap_or("");
             let is_dlq = referenced_dlq_arns.contains(arn) || is_dlq_name(&q.name);
 
@@ -554,6 +573,14 @@ impl Connector for SqsConnector {
                     severity: "warn".into(),
                     target_tab: Some("messages".into()),
                 });
+            } else if inf > 0 && attention.len() < 5 {
+                attention.push(AttentionItem {
+                    resource_id: Some(q.id.as_str().to_string()),
+                    title: format!("SQS Queue '{}'", q.name),
+                    detail: format!("{inf} message(s) currently in-flight"),
+                    severity: "info".into(),
+                    target_tab: Some("messages".into()),
+                });
             }
 
             let dlq_label = match redrive {
@@ -578,6 +605,21 @@ impl Connector for SqsConnector {
             } else {
                 None
             });
+            let max_size_label = if max_size_bytes >= 1024 {
+                format!("{} KB", max_size_bytes / 1024)
+            } else if max_size_bytes > 0 {
+                format!("{max_size_bytes} B")
+            } else {
+                "—".into()
+            };
+            let enc_label = if has_kms {
+                "KMS"
+            } else if has_sse_sqs {
+                "SSE-SQS"
+            } else {
+                "None"
+            };
+
             rows.push(vec![
                 q.name.clone(),
                 if is_fifo { "FIFO" } else { "Standard" }.into(),
@@ -586,11 +628,16 @@ impl Connector for SqsConnector {
                 del.to_string(),
                 format!("{vis_timeout}s"),
                 retention_label,
+                format!("{delay_secs}s"),
+                format!("{wait_secs}s"),
+                max_size_label,
+                enc_label.into(),
                 dlq_label,
             ]);
         }
 
-        let mut stats = vec![
+        let total_messages = total_visible + total_inflight + total_delayed;
+        let stats = vec![
             OverviewStat {
                 label: "Region".into(),
                 value: self.region.clone(),
@@ -605,6 +652,11 @@ impl Connector for SqsConnector {
                 label: "Standard / FIFO".into(),
                 value: format!("{std_count} / {fifo_count}"),
                 tone: None,
+            },
+            OverviewStat {
+                label: "Total Messages".into(),
+                value: total_messages.to_string(),
+                tone: Some(if total_messages > 0 { "info" } else { "ok" }.into()),
             },
             OverviewStat {
                 label: "Approx Visible".into(),
@@ -622,18 +674,26 @@ impl Connector for SqsConnector {
                 tone: None,
             },
             OverviewStat {
-                label: "DLQs / w/ Policy".into(),
-                value: format!("{dlq_queues_count} / {dlq_policy_count}"),
+                label: "Dead-Letter Messages".into(),
+                value: dlq_messages_total.to_string(),
                 tone: Some(if dlq_messages_total > 0 { "error" } else { "ok" }.into()),
             },
+            OverviewStat {
+                label: "DLQs / w/ Policy".into(),
+                value: format!("{dlq_queues_count} / {dlq_policy_count}"),
+                tone: None,
+            },
+            OverviewStat {
+                label: "Long-Poll Queues".into(),
+                value: format!("{long_poll_count} / {}", queues.len()),
+                tone: None,
+            },
+            OverviewStat {
+                label: "Encrypted Queues".into(),
+                value: format!("{encrypted_count} / {}", queues.len()),
+                tone: None,
+            },
         ];
-        if let Some(ref ep) = self.endpoint {
-            stats.push(OverviewStat {
-                label: "Endpoint".into(),
-                value: ep.clone(),
-                tone: Some("info".into()),
-            });
-        }
 
         let tables = if rows.is_empty() {
             vec![]
@@ -648,6 +708,10 @@ impl Connector for SqsConnector {
                     "Delayed".into(),
                     "Visibility".into(),
                     "Retention".into(),
+                    "Delay".into(),
+                    "Long Poll".into(),
+                    "Max Size".into(),
+                    "Encryption".into(),
                     "Dead-Letter".into(),
                 ],
                 rows,
