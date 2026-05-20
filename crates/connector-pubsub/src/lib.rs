@@ -146,6 +146,18 @@ struct SubObj {
     name: String,
     #[serde(default)]
     topic: String,
+    #[serde(rename = "ackDeadlineSeconds", default)]
+    ack_deadline_seconds: Option<u64>,
+    #[serde(rename = "retainAckedMessages", default)]
+    retain_acked_messages: bool,
+    #[serde(rename = "messageRetentionDuration", default)]
+    message_retention_duration: Option<String>,
+    #[serde(rename = "enableMessageOrdering", default)]
+    enable_message_ordering: bool,
+    #[serde(rename = "pushConfig", default)]
+    push_config: Option<serde_json::Value>,
+    #[serde(rename = "deadLetterPolicy", default)]
+    dead_letter_policy: Option<serde_json::Value>,
 }
 
 #[derive(Deserialize)]
@@ -228,15 +240,86 @@ impl Connector for PubSubConnector {
 
     async fn overview(&self) -> connector_sdk::Result<connector_sdk::OverviewData> {
         use connector_sdk::{OverviewData, OverviewStat, OverviewTable};
-        let all = self.list_resources(None, PageRequest::default()).await?.items;
-        let topics: Vec<_> = all
-            .iter()
-            .filter(|r| r.kind == ResourceKind::Topic)
-            .collect();
-        let subs: Vec<_> = all
-            .iter()
-            .filter(|r| r.kind == ResourceKind::Subscription)
-            .collect();
+        let t_url = self.url(&format!("projects/{}/topics", self.project_id));
+        let t_resp: ListTopicsResp = self
+            .apply_auth(self.http.get(&t_url))
+            .send()
+            .await
+            .map_err(|e| ConnectorError::new(ConnectorErrorKind::Connection, e.to_string()))?
+            .json()
+            .await
+            .unwrap_or(ListTopicsResp { topics: vec![] });
+
+        let s_url = self.url(&format!("projects/{}/subscriptions", self.project_id));
+        let s_resp: ListSubsResp = self
+            .apply_auth(self.http.get(&s_url))
+            .send()
+            .await
+            .map_err(|e| ConnectorError::new(ConnectorErrorKind::Connection, e.to_string()))?
+            .json()
+            .await
+            .unwrap_or(ListSubsResp {
+                subscriptions: vec![],
+            });
+
+        let mut push_count = 0usize;
+        let mut pull_count = 0usize;
+        let mut ordered_count = 0usize;
+        let mut dlq_count = 0usize;
+        let mut retain_count = 0usize;
+
+        let mut sub_rows = Vec::new();
+        let mut sub_ids = Vec::new();
+        for s in &s_resp.subscriptions {
+            let short = s.name.rsplit('/').next().unwrap_or(&s.name).to_string();
+            let topic_name = s.topic.rsplit('/').next().unwrap_or("—").to_string();
+            let push_ep = s
+                .push_config
+                .as_ref()
+                .and_then(|p| p.get("pushEndpoint"))
+                .and_then(|v| v.as_str())
+                .filter(|ep| !ep.is_empty());
+            if push_ep.is_some() {
+                push_count += 1;
+            } else {
+                pull_count += 1;
+            }
+            if s.enable_message_ordering {
+                ordered_count += 1;
+            }
+            if s.retain_acked_messages {
+                retain_count += 1;
+            }
+            let dlq_topic = s
+                .dead_letter_policy
+                .as_ref()
+                .and_then(|d| d.get("deadLetterTopic"))
+                .and_then(|v| v.as_str())
+                .map(|t| t.rsplit('/').next().unwrap_or(t).to_string());
+            if dlq_topic.is_some() {
+                dlq_count += 1;
+            }
+            sub_ids.push(Some(s.name.clone()));
+            sub_rows.push(vec![
+                short,
+                topic_name,
+                if push_ep.is_some() { "Push" } else { "Pull" }.into(),
+                s.ack_deadline_seconds
+                    .map(|a| format!("{a}s"))
+                    .unwrap_or_else(|| "10s".into()),
+                s.message_retention_duration
+                    .clone()
+                    .unwrap_or_else(|| "7d".into()),
+                dlq_topic.unwrap_or_else(|| "—".into()),
+                if s.enable_message_ordering { "yes" } else { "no" }.into(),
+            ]);
+        }
+
+        let endpoint_label = if self.base_url.contains("googleapis.com") {
+            "Cloud (googleapis.com)".to_string()
+        } else {
+            format!("Emulator ({})", self.base_url)
+        };
 
         let stats = vec![
             OverviewStat {
@@ -245,53 +328,78 @@ impl Connector for PubSubConnector {
                 tone: Some("info".into()),
             },
             OverviewStat {
+                label: "Endpoint".into(),
+                value: endpoint_label,
+                tone: None,
+            },
+            OverviewStat {
                 label: "Topics".into(),
-                value: topics.len().to_string(),
+                value: t_resp.topics.len().to_string(),
                 tone: None,
             },
             OverviewStat {
                 label: "Subscriptions".into(),
-                value: subs.len().to_string(),
+                value: s_resp.subscriptions.len().to_string(),
+                tone: None,
+            },
+            OverviewStat {
+                label: "Pull / Push".into(),
+                value: format!("{pull_count} / {push_count}"),
+                tone: None,
+            },
+            OverviewStat {
+                label: "Ordered Subs".into(),
+                value: ordered_count.to_string(),
+                tone: None,
+            },
+            OverviewStat {
+                label: "DLQ Configured".into(),
+                value: dlq_count.to_string(),
+                tone: None,
+            },
+            OverviewStat {
+                label: "Retain Acked".into(),
+                value: retain_count.to_string(),
                 tone: None,
             },
         ];
 
         let mut tables = Vec::new();
-        if !topics.is_empty() {
+        if !t_resp.topics.is_empty() {
             tables.push(OverviewTable {
                 title: "Topics".into(),
-                columns: vec!["Name".into(), "Linked Subscriptions".into()],
-                rows: topics
+                columns: vec!["Name".into(), "Resource Path".into(), "Linked Subscriptions".into()],
+                rows: t_resp
+                    .topics
                     .iter()
                     .map(|t| {
-                        let linked = subs
+                        let short = t.name.rsplit('/').next().unwrap_or(&t.name).to_string();
+                        let linked = s_resp
+                            .subscriptions
                             .iter()
-                            .filter(|s| s.parent.as_ref() == Some(&t.id))
+                            .filter(|s| s.topic == t.name)
                             .count();
-                        vec![t.name.clone(), linked.to_string()]
+                        vec![short, t.name.clone(), linked.to_string()]
                     })
                     .collect(),
-                row_resource_ids: topics.iter().map(|t| Some(t.id.as_str().to_string())).collect(),
+                row_resource_ids: t_resp.topics.iter().map(|t| Some(t.name.clone())).collect(),
                 row_highlights: vec![],
             });
         }
-        if !subs.is_empty() {
+        if !sub_rows.is_empty() {
             tables.push(OverviewTable {
                 title: "Subscriptions".into(),
-                columns: vec!["Name".into(), "Source Topic".into()],
-                rows: subs
-                    .iter()
-                    .map(|s| {
-                        let topic_name = s
-                            .parent
-                            .as_ref()
-                            .and_then(|p| p.as_str().rsplit('/').next())
-                            .unwrap_or("—")
-                            .to_string();
-                        vec![s.name.clone(), topic_name]
-                    })
-                    .collect(),
-                row_resource_ids: subs.iter().map(|s| Some(s.id.as_str().to_string())).collect(),
+                columns: vec![
+                    "Name".into(),
+                    "Source Topic".into(),
+                    "Mode".into(),
+                    "Ack Deadline".into(),
+                    "Retention".into(),
+                    "DLQ Topic".into(),
+                    "Ordering".into(),
+                ],
+                rows: sub_rows,
+                row_resource_ids: sub_ids,
                 row_highlights: vec![],
             });
         }
