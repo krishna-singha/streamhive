@@ -4,10 +4,11 @@ use connector_sdk::{
     BrowseCapability, BrowseMode, BrowseQuery, Browser, CapabilitySet, CompiledTailFilter,
     ConfigEntry, ConfigField, ConfigSchema, ConnectionInfo, Connector, ConnectorConfig,
     ConnectorError, ConnectorErrorKind, ConnectorFactory, ConnectorMetadata, CreateResource,
-    FieldKind, FilterCapability, Header, Health, Message, MessagePage, MessagePosition, NewMessage,
+    FailedItem, FailedPage, FailureStore, FailureStoreInfo, FieldKind, FilterCapability, Header,
+    Health, ItemOutcome, ItemResult, Message, MessagePage, MessagePosition, MessageRef, NewMessage,
     NodeRole, Page, PageRequest, PublishResult, Publisher, Resource, ResourceCreate,
     ResourceDelete, ResourceDetails, ResourceDiscovery, ResourceId, ResourceKind, ResourcePage,
-    ResourcePurge, Secrets, StartPointKind, TailCapability, TailEvent, TailHandle, TailMode,
+    ResourcePurge, RetryOptions, Secrets, StartPointKind, TailCapability, TailEvent, TailHandle, TailMode,
     TailOptions, Tailer, Topology, TopologyKind, TopologyNode, TopologyProvider,
 };
 use serde::Deserialize;
@@ -223,7 +224,7 @@ impl Connector for PubSubConnector {
             }),
             delivery_control: true,
             consumer_groups: false,
-            failure_store: false,
+            failure_store: true,
             topology: true,
             jobs: false,
         }
@@ -436,6 +437,9 @@ impl Connector for PubSubConnector {
         Some(self)
     }
     fn as_tailer(&self) -> Option<&dyn Tailer> {
+        Some(self)
+    }
+    fn as_failure_store(&self) -> Option<&dyn FailureStore> {
         Some(self)
     }
     fn as_topology_provider(&self) -> Option<&dyn TopologyProvider> {
@@ -974,6 +978,209 @@ impl Tailer for PubSubConnector {
         });
 
         Ok(TailHandle { rx, cancel })
+    }
+}
+
+#[async_trait]
+impl FailureStore for PubSubConnector {
+    async fn list_failure_stores(&self) -> connector_sdk::Result<Vec<FailureStoreInfo>> {
+        let s_url = self.url(&format!("projects/{}/subscriptions", self.project_id));
+        let s_resp: ListSubsResp = self
+            .apply_auth(self.http.get(&s_url))
+            .send()
+            .await
+            .map_err(|e| ConnectorError::new(ConnectorErrorKind::Connection, e.to_string()))?
+            .json()
+            .await
+            .unwrap_or(ListSubsResp {
+                subscriptions: vec![],
+            });
+
+        let mut seen = std::collections::HashSet::new();
+        let mut out = Vec::new();
+        let dlq_topics: std::collections::HashMap<String, String> = s_resp
+            .subscriptions
+            .iter()
+            .filter_map(|s| {
+                let dt = s
+                    .dead_letter_policy
+                    .as_ref()
+                    .and_then(|d| d.get("deadLetterTopic"))
+                    .and_then(|v| v.as_str())?;
+                Some((dt.to_string(), s.topic.clone()))
+            })
+            .collect();
+
+        const SUFFIXES: [&str; 8] = [
+            ".dlq", "-dlq", "_dlq", ".dead", "-dead", ".dlt", "-dlq-sub", ".dlq-sub",
+        ];
+        for s in &s_resp.subscriptions {
+            let sub_short = s.name.rsplit('/').next().unwrap_or(&s.name);
+            let topic_short = s.topic.rsplit('/').next().unwrap_or(&s.topic);
+            let sub_lower = sub_short.to_lowercase();
+            let topic_lower = topic_short.to_lowercase();
+            let is_dlq = dlq_topics.contains_key(&s.topic)
+                || SUFFIXES.iter().any(|sfx| sub_lower.ends_with(sfx) || topic_lower.ends_with(sfx));
+            if is_dlq && seen.insert(s.name.clone()) {
+                let target = dlq_topics.get(&s.topic).cloned().or_else(|| {
+                    SUFFIXES.iter().find_map(|sfx| {
+                        topic_lower
+                            .strip_suffix(sfx)
+                            .map(|base| format!("projects/{}/topics/{}", self.project_id, &topic_short[..base.len()]))
+                    })
+                });
+                out.push(FailureStoreInfo {
+                    id: ResourceId::new(&s.name),
+                    name: format!("{sub_short} ({topic_short})"),
+                    target_resource: target.map(ResourceId::new),
+                    native: dlq_topics.contains_key(&s.topic),
+                    count: None,
+                });
+            }
+        }
+        Ok(out)
+    }
+
+    async fn list_failed(
+        &self,
+        store: &ResourceId,
+        page: PageRequest,
+    ) -> connector_sdk::Result<FailedPage> {
+        let msg_page = self
+            .browse(
+                store,
+                BrowseQuery {
+                    page,
+                    start: None,
+                    partition: None,
+                },
+            )
+            .await?;
+        let items = msg_page
+            .items
+            .into_iter()
+            .enumerate()
+            .map(|(idx, m)| {
+                let ack_id = m
+                    .metadata
+                    .get("ackId")
+                    .and_then(|v| v.as_str())
+                    .map(String::from);
+                let reason = m
+                    .headers
+                    .iter()
+                    .find(|h| h.key == "x-failure-reason")
+                    .map(|h| String::from_utf8_lossy(&h.value).to_string())
+                    .or_else(|| Some("Dead-lettered".into()));
+                FailedItem {
+                    reference: MessageRef {
+                        id: m.id.clone().unwrap_or_else(|| idx.to_string()),
+                        position: None,
+                        receipt: ack_id,
+                    },
+                    message: m,
+                    reason,
+                    error_detail: None,
+                    attempts: None,
+                    original_resource: None,
+                    metadata: BTreeMap::new(),
+                }
+            })
+            .collect();
+        Ok(Page {
+            items,
+            next_cursor: None,
+        })
+    }
+
+    async fn retry(
+        &self,
+        store: &ResourceId,
+        items: &[MessageRef],
+        options: RetryOptions,
+    ) -> connector_sdk::Result<Vec<ItemResult>> {
+        let target = options.target_override.ok_or_else(|| {
+            ConnectorError::new(
+                ConnectorErrorKind::InvalidRequest,
+                "Target Pub/Sub topic required for DLQ retry",
+            )
+        })?;
+        let msg_page = self
+            .browse(
+                store,
+                BrowseQuery {
+                    page: PageRequest {
+                        limit: 100,
+                        cursor: None,
+                    },
+                    start: None,
+                    partition: None,
+                },
+            )
+            .await?;
+        let by_id: std::collections::HashMap<String, Message> = msg_page
+            .items
+            .into_iter()
+            .filter_map(|m| m.id.clone().map(|id| (id, m)))
+            .collect();
+
+        let mut results = Vec::new();
+        let mut ack_ids = Vec::new();
+        for item in items {
+            let Some(msg) = by_id.get(&item.id) else {
+                results.push(ItemResult {
+                    reference: item.clone(),
+                    outcome: ItemOutcome::Failed {
+                        error: "Message no longer available in subscription".into(),
+                    },
+                });
+                continue;
+            };
+            match self
+                .publish(
+                    &target,
+                    NewMessage {
+                        key: msg.key.clone(),
+                        headers: msg.headers.clone(),
+                        payload: msg.payload.clone(),
+                        attributes: BTreeMap::new(),
+                    },
+                )
+                .await
+            {
+                Ok(_) => {
+                    if let Some(ack) = item
+                        .receipt
+                        .clone()
+                        .or_else(|| msg.metadata.get("ackId").and_then(|v| v.as_str()).map(String::from))
+                    {
+                        ack_ids.push(ack);
+                    }
+                    results.push(ItemResult {
+                        reference: item.clone(),
+                        outcome: ItemOutcome::Ok,
+                    });
+                }
+                Err(e) => {
+                    results.push(ItemResult {
+                        reference: item.clone(),
+                        outcome: ItemOutcome::Failed { error: e.message },
+                    });
+                }
+            }
+        }
+        if options.delete_source && !ack_ids.is_empty() {
+            let ack_url = self.url(&format!("{}:acknowledge", store.as_str()));
+            let _ = self
+                .apply_auth(
+                    self.http
+                        .post(&ack_url)
+                        .json(&serde_json::json!({ "ackIds": ack_ids })),
+                )
+                .send()
+                .await;
+        }
+        Ok(results)
     }
 }
 
