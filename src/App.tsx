@@ -66,7 +66,7 @@ export function App() {
 
   const resourceNavLabel = useMemo(() => {
     const kind = activeSession?.metadata.kind;
-    if (kind === "kafka" || kind === "fake") return "Topics";
+    if (kind === "kafka") return "Topics";
     if (kind === "redis_streams") return "Streams";
     if (kind === "nats") return "Streams / Subjects";
     if (kind === "pubsub") return "Topics & Subs";

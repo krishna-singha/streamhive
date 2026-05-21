@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useState } from "react";
 import {
   ChevronDown,
   ChevronRight,
@@ -85,10 +85,7 @@ export function ConnectionModal() {
     setStatus,
   } = useAppStore();
 
-  const realDescriptors = useMemo(
-    () => descriptors.filter((d) => d.kind !== "fake"),
-    [descriptors]
-  );
+  const realDescriptors = descriptors;
 
   const [connectorType, setConnectorType] = useState(
     realDescriptors[0]?.kind ?? "kafka"
