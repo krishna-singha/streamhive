@@ -532,7 +532,11 @@ pub async fn retry_failed_items(
         .connector
         .as_failure_store()
         .ok_or_else(|| ConnectorError::unsupported("failure_store"))?;
-    fs.retry(&store, &items, options).await
+    with_timeout(
+        Duration::from_secs(120),
+        fs.retry(&store, &items, options),
+    )
+    .await
 }
 
 #[tauri::command]
@@ -672,6 +676,14 @@ pub async fn capture_fixture(
         .connector
         .as_browser()
         .ok_or_else(|| ConnectorError::unsupported("browse"))?;
+    if session.file.read_only
+        && browser.browse_mode() == BrowseMode::ReceiveAffectsDelivery
+        && !session.file.allow_side_effect_reads
+    {
+        return Err(ConnectorError::read_only(
+            "capture_fixture (side-effectful receive disabled on read-only connection)",
+        ));
+    }
     let limit = max_messages.unwrap_or(500).min(10_000);
     let mut collected = Vec::new();
     let mut cursor: Option<String> = None;

@@ -64,6 +64,9 @@ export function TailTab({ session }: { session: ConnectedSessionInfo }) {
   });
 
   useEffect(() => {
+    setTailId(null);
+    setMessages([]);
+    setSelectedIdx(null);
     return () => {
       if (tailIdRef.current) {
         api.stopTail(tailIdRef.current).catch(() => {});
