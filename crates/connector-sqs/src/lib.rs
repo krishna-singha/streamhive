@@ -427,7 +427,7 @@ impl Connector for SqsConnector {
                 seek_timestamp: false,
             }),
             tail: Some(TailCapability {
-                mode: TailMode::ReceiveAffectsDelivery,
+                mode: TailMode::PollingSnapshot,
                 start_points: vec![StartPointKind::Latest],
                 partitions: false,
                 filters: FilterCapability {
@@ -1036,7 +1036,7 @@ impl Browser for SqsConnector {
 #[async_trait]
 impl Tailer for SqsConnector {
     fn tail_mode(&self) -> TailMode {
-        TailMode::ReceiveAffectsDelivery
+        TailMode::PollingSnapshot
     }
 
     fn supported_start_points(&self) -> Vec<StartPointKind> {
