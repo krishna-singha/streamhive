@@ -23,6 +23,9 @@ pub fn run() {
                 .join("workspace");
             let state = AppState::new(workspace_dir)?;
             app.manage(state);
+            if let Some(window) = app.get_webview_window("main") {
+                let _ = window.set_icon(tauri::include_image!("icons/icon.png"));
+            }
             Ok(())
         })
         .on_window_event(|window, event| {
