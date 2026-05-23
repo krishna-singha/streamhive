@@ -11,12 +11,14 @@ import {
   Play,
   Plus,
   Radio,
+  Search,
   ShieldAlert,
   Square,
   Trash2,
   Users,
 } from "lucide-react";
 import { api } from "./api/client";
+import { CommandPalette } from "./components/CommandPalette";
 import { ConfirmDialog } from "./components/ConfirmDialog";
 import { ConnectionModal } from "./components/ConnectionModal";
 import { ConsumersTab } from "./features/consumers/ConsumersTab";
@@ -51,6 +53,7 @@ export function App() {
     openEditConnection,
   } = useAppStore();
 
+  const [showPalette, setShowPalette] = useState(false);
   const [confirmAction, setConfirmAction] = useState<{
     type: "delete-conn" | "delete-res" | "purge-res";
     id: string;
@@ -101,6 +104,31 @@ export function App() {
     return tabs;
   }, [activeSession, resourceNavLabel]);
 
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (!(e.metaKey || e.ctrlKey)) return;
+      const key = e.key.toLowerCase();
+      if (key === "k") {
+        e.preventDefault();
+        setShowPalette((v) => !v);
+      } else if (key === "n") {
+        e.preventDefault();
+        openNewConnection();
+      } else if (key === "r" && activeSession) {
+        e.preventDefault();
+        loadResources(activeSession.connection_id);
+      } else if (key >= "1" && key <= "7" && availableTabs.length > 0) {
+        const idx = Number(key) - 1;
+        if (availableTabs[idx]) {
+          e.preventDefault();
+          setActiveTab(availableTabs[idx].id);
+        }
+      }
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [activeSession, availableTabs, loadResources, openNewConnection, setActiveTab]);
+
   const handleConfirm = async () => {
     if (!confirmAction) return;
     const act = confirmAction;
@@ -128,14 +156,25 @@ export function App() {
       {/* Top Titlebar */}
       <header className="titlebar">
         <div className="titlebar-brand">
-          <Layers size={16} color="#3b82f6" />
+          <Layers size={16} color="var(--accent)" />
           <span>StreamHive</span>
-          <span className="badge">v2.2</span>
+          <span className="badge" style={{ fontSize: 10 }}>v2.2</span>
         </div>
+        <button
+          className="titlebar-search-btn"
+          onClick={() => setShowPalette(true)}
+          title="Open Command Palette (⌘K)"
+        >
+          <span style={{ display: "inline-flex", alignItems: "center", gap: 6 }}>
+            <Search size={12} />
+            <span>Jump to view, queue, or connection…</span>
+          </span>
+          <span className="kbd">⌘K</span>
+        </button>
         <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
           {activeConn && (
-            <span className="badge">
-              {activeConn.name} ({activeConn.environment})
+            <span className="badge badge-blue">
+              {activeConn.name} · {activeConn.environment}
             </span>
           )}
           <button className="btn btn-primary" onClick={openNewConnection}>
@@ -274,7 +313,7 @@ export function App() {
             <div style={{ maxWidth: 420 }}>
               {activeConn
                 ? "Click Connect to open a session, discover resources, inspect messages, and live-tail."
-                : "Create a connection to get started. Try the built-in Demo / In-Memory Broker to explore all IDE features immediately."}
+                : "Create a connection to inspect topics, queues, streams, dead letters, and live traffic across Kafka, RabbitMQ, SQS, Pub/Sub, NATS, Redis, BullMQ, and Sidekiq."}
             </div>
             {activeConn ? (
               <button className="btn btn-primary" onClick={() => connect(activeConn.id)}>
@@ -312,6 +351,8 @@ export function App() {
           <span>{Object.keys(sessions).length} active session(s)</span>
         </div>
       </footer>
+
+      {showPalette && <CommandPalette onClose={() => setShowPalette(false)} />}
 
       {showConnectionModal && <ConnectionModal />}
 
