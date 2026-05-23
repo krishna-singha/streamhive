@@ -4,7 +4,6 @@ import {
   Database,
   Edit2,
   Folder,
-  Layers,
   ListTree,
   Lock,
   Network,
@@ -18,6 +17,7 @@ import {
   Users,
 } from "lucide-react";
 import { api } from "./api/client";
+import appLogo from "./assets/logo.png";
 import { CommandPalette } from "./components/CommandPalette";
 import { ConfirmDialog } from "./components/ConfirmDialog";
 import { ConnectionModal } from "./components/ConnectionModal";
@@ -155,7 +155,7 @@ export function App() {
       {/* Top Titlebar */}
       <header className="titlebar">
         <div className="titlebar-brand">
-          <Layers size={16} color="var(--accent)" />
+          <img src={appLogo} alt="StreamHive" width={18} height={18} style={{ borderRadius: 4 }} />
           <span>StreamHive</span>
         </div>
         <button
@@ -304,7 +304,7 @@ export function App() {
 
         {!activeSession ? (
           <div className="empty-state">
-            <Layers size={36} color="#3b82f6" />
+            <img src={appLogo} alt="StreamHive" width={48} height={48} style={{ borderRadius: 10 }} />
             <div style={{ fontSize: 16, fontWeight: 600, color: "var(--text)" }}>
               {activeConn ? `Connect to "${activeConn.name}"` : "Welcome to StreamHive"}
             </div>
