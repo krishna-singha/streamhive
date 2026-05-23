@@ -32,7 +32,6 @@ import { extractErrorMessage, type MainTabId, useAppStore } from "./stores/useAp
 
 export function App() {
   const {
-    workspacePath,
     connections,
     sessions,
     activeConnectionId,
@@ -158,7 +157,6 @@ export function App() {
         <div className="titlebar-brand">
           <Layers size={16} color="var(--accent)" />
           <span>StreamHive</span>
-          <span className="badge" style={{ fontSize: 10 }}>v2.2</span>
         </div>
         <button
           className="titlebar-search-btn"
@@ -341,10 +339,7 @@ export function App() {
       {/* Bottom Status Bar */}
       <footer className="statusbar">
         <div style={{ display: "flex", alignItems: "center", gap: 12 }}>
-          <span className="mono truncate" title={workspacePath}>
-            Workspace: {workspacePath || "—"}
-          </span>
-          {statusMessage && <span>• {statusMessage}</span>}
+          {statusMessage ? <span>{statusMessage}</span> : <span>Ready</span>}
         </div>
         <div style={{ display: "flex", alignItems: "center", gap: 10 }}>
           {activeSession?.read_only && <span style={{ color: "#fcd34d" }}>READ-ONLY</span>}
