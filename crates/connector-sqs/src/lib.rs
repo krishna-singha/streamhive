@@ -129,7 +129,8 @@ impl ConnectorFactory for SqsConnectorFactory {
                     .map(String::from)
             });
 
-        let mut loader = aws_config::from_env().region(Region::new(region.clone()));
+        let mut loader =
+            aws_config::defaults(aws_config::BehaviorVersion::latest()).region(Region::new(region.clone()));
         if let Some(ref ep) = endpoint {
             loader = loader.endpoint_url(ep);
         }

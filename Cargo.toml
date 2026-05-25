@@ -20,7 +20,6 @@ members = [
 version = "2.2.0"
 edition = "2021"
 license = "MIT"
-authors = ["Krishna Singha"]
 
 [workspace.dependencies]
 async-trait = "0.1"

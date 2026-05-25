@@ -10,9 +10,11 @@ use store::{ConnectionFile, WorkspaceStore};
 use tokio_util::sync::CancellationToken;
 
 pub struct ConnectedSession {
+    #[allow(dead_code)]
     pub connection_id: String,
     pub file: ConnectionFile,
     pub connector: Arc<dyn Connector>,
+    #[allow(dead_code)]
     pub opened_at: Instant,
 }
 
