@@ -14,7 +14,8 @@ export type MainTabId =
   | "messages"
   | "tail"
   | "failures"
-  | "topology";
+  | "topology"
+  | "fixtures";
 
 interface AppState {
   workspacePath: string;

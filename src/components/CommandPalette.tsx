@@ -1,6 +1,7 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import {
   Activity,
+  Archive,
   Database,
   ListTree,
   Network,
@@ -62,6 +63,7 @@ export function CommandPalette({ onClose }: { onClose: () => void }) {
         { id: "tail", label: "Go to Live Tail", enabled: !!caps.tail, icon: <Radio size={14} />, kbd: "⌘5" },
         { id: "failures", label: "Go to Dead Letters", enabled: caps.failure_store, icon: <ShieldAlert size={14} />, kbd: "⌘6" },
         { id: "topology", label: "Go to Topology", enabled: caps.topology, icon: <Network size={14} />, kbd: "⌘7" },
+        { id: "fixtures", label: "Go to Fixtures", enabled: !!caps.browse || caps.publish, icon: <Archive size={14} />, kbd: "⌘8" },
       ];
       for (const t of tabDefs) {
         if (!t.enabled) continue;

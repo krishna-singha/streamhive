@@ -1,6 +1,7 @@
 import { useEffect, useMemo, useState } from "react";
 import {
   Activity,
+  Archive,
   Database,
   Edit2,
   Folder,
@@ -23,6 +24,7 @@ import { ConfirmDialog } from "./components/ConfirmDialog";
 import { ConnectionModal } from "./components/ConnectionModal";
 import { ConsumersTab } from "./features/consumers/ConsumersTab";
 import { FailuresTab } from "./features/failures/FailuresTab";
+import { FixturesTab } from "./features/fixtures/FixturesTab";
 import { MessagesTab } from "./features/messages/MessagesTab";
 import { OverviewTab } from "./features/overview/OverviewTab";
 import { ResourcesTab } from "./features/resources/ResourcesTab";
@@ -100,6 +102,9 @@ export function App() {
     if (caps.topology) {
       tabs.push({ id: "topology", label: "Topology", icon: <Network size={13} /> });
     }
+    if (caps.browse || caps.publish) {
+      tabs.push({ id: "fixtures", label: "Fixtures", icon: <Archive size={13} /> });
+    }
     return tabs;
   }, [activeSession, resourceNavLabel]);
 
@@ -116,7 +121,7 @@ export function App() {
       } else if (key === "r" && activeSession) {
         e.preventDefault();
         loadResources(activeSession.connection_id);
-      } else if (key >= "1" && key <= "7" && availableTabs.length > 0) {
+      } else if (key >= "1" && key <= "8" && availableTabs.length > 0) {
         const idx = Number(key) - 1;
         if (availableTabs[idx]) {
           e.preventDefault();
@@ -332,6 +337,7 @@ export function App() {
             {activeTab === "tail" && <TailTab session={activeSession} />}
             {activeTab === "failures" && <FailuresTab session={activeSession} />}
             {activeTab === "topology" && <TopologyTab session={activeSession} />}
+            {activeTab === "fixtures" && <FixturesTab session={activeSession} />}
           </div>
         )}
       </main>
