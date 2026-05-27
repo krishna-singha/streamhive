@@ -739,6 +739,17 @@ pub fn verify_fixture(
 }
 
 #[tauri::command]
+pub fn read_fixture_ndjson(
+    state: State<'_, AppState>,
+    name: String,
+) -> connector_sdk::Result<String> {
+    let dir = state.workspace.read().unwrap().fixtures_dir();
+    let (ndjson_path, _) = fixtures::fixture_paths(&dir, &name);
+    std::fs::read_to_string(&ndjson_path)
+        .map_err(|e| ConnectorError::new(ConnectorErrorKind::NotFound, e.to_string()))
+}
+
+#[tauri::command]
 pub async fn replay_fixture(
     state: State<'_, AppState>,
     connection_id: String,

@@ -71,6 +71,7 @@ pub fn run() {
             commands::list_fixtures,
             commands::capture_fixture,
             commands::verify_fixture,
+            commands::read_fixture_ndjson,
             commands::replay_fixture,
         ])
         .run(tauri::generate_context!())
