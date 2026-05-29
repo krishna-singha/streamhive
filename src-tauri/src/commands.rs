@@ -746,7 +746,7 @@ pub fn export_fixture_ndjson(
 ) -> connector_sdk::Result<String> {
     use tauri::Manager;
     let dir = state.workspace.read().unwrap().fixtures_dir();
-    let (ndjson_path, _) = fixtures::fixture_paths(&dir, &name);
+    let (ndjson_path, _) = fixtures::resolve_existing_fixture_paths(&dir, &name);
     if !ndjson_path.exists() {
         return Err(ConnectorError::new(
             ConnectorErrorKind::NotFound,

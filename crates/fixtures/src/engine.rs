@@ -91,6 +91,37 @@ pub struct ReplayReport {
     pub dry_run: bool,
 }
 
+fn summarize_fixture(stem: String, manifest_path: &Path) -> FixtureSummary {
+    if manifest_path.exists() {
+        if let Ok(bytes) = fs::read(manifest_path) {
+            if let Ok(m) = serde_json::from_slice::<FixtureManifest>(&bytes) {
+                return FixtureSummary {
+                    name: stem,
+                    status: "valid".into(),
+                    message_count: Some(m.message_count),
+                    byte_size: Some(m.byte_size),
+                    created_at: Some(m.created_at),
+                };
+            }
+        }
+        FixtureSummary {
+            name: stem,
+            status: "corrupt_manifest".into(),
+            message_count: None,
+            byte_size: None,
+            created_at: None,
+        }
+    } else {
+        FixtureSummary {
+            name: stem,
+            status: "incomplete".into(),
+            message_count: None,
+            byte_size: None,
+            created_at: None,
+        }
+    }
+}
+
 pub fn list_fixtures(fixtures_dir: &Path) -> Result<Vec<FixtureSummary>> {
     if !fixtures_dir.exists() {
         return Ok(Vec::new());
@@ -99,42 +130,21 @@ pub fn list_fixtures(fixtures_dir: &Path) -> Result<Vec<FixtureSummary>> {
     for entry in fs::read_dir(fixtures_dir)? {
         let entry = entry?;
         let path = entry.path();
-        if path.extension().and_then(|e| e.to_str()) == Some("ndjson") {
+        if path.is_dir() {
+            if let Some(stem) = path.file_name().and_then(|s| s.to_str()).map(String::from) {
+                let (ndjson_path, manifest_path) = fixture_paths(fixtures_dir, &stem);
+                if ndjson_path.exists() {
+                    out.push(summarize_fixture(stem, &manifest_path));
+                }
+            }
+        } else if path.extension().and_then(|e| e.to_str()) == Some("ndjson") {
             let stem = path
                 .file_stem()
                 .and_then(|s| s.to_str())
                 .unwrap_or("fixture")
                 .to_string();
             let manifest_path = fixtures_dir.join(format!("{stem}.manifest.json"));
-            if manifest_path.exists() {
-                if let Ok(bytes) = fs::read(&manifest_path) {
-                    if let Ok(m) = serde_json::from_slice::<FixtureManifest>(&bytes) {
-                        out.push(FixtureSummary {
-                            name: stem,
-                            status: "valid".into(),
-                            message_count: Some(m.message_count),
-                            byte_size: Some(m.byte_size),
-                            created_at: Some(m.created_at),
-                        });
-                        continue;
-                    }
-                }
-                out.push(FixtureSummary {
-                    name: stem,
-                    status: "corrupt_manifest".into(),
-                    message_count: None,
-                    byte_size: None,
-                    created_at: None,
-                });
-            } else {
-                out.push(FixtureSummary {
-                    name: stem,
-                    status: "incomplete".into(),
-                    message_count: None,
-                    byte_size: None,
-                    created_at: None,
-                });
-            }
+            out.push(summarize_fixture(stem, &manifest_path));
         }
     }
     out.sort_by(|a, b| a.name.cmp(&b.name));
@@ -149,11 +159,11 @@ pub fn capture_messages(
     messages: &[Message],
     limits: &CaptureLimits,
 ) -> Result<FixtureManifest> {
-    fs::create_dir_all(fixtures_dir)?;
     let safe_name = sanitize_name(name);
     let ndjson_name = format!("{safe_name}.ndjson");
-    let ndjson_path = fixtures_dir.join(&ndjson_name);
-    let manifest_path = fixtures_dir.join(format!("{safe_name}.manifest.json"));
+    let (ndjson_path, manifest_path) = fixture_paths(fixtures_dir, &safe_name);
+    let fixture_dir = ndjson_path.parent().unwrap_or(fixtures_dir);
+    fs::create_dir_all(fixture_dir)?;
 
     let created_at = Utc::now().to_rfc3339();
     let header = FixtureHeader {
@@ -166,7 +176,7 @@ pub fn capture_messages(
         },
     };
 
-    let mut tmp_ndjson = NamedTempFile::new_in(fixtures_dir)?;
+    let mut tmp_ndjson = NamedTempFile::new_in(fixture_dir)?;
     let mut hasher = Sha256::new();
     let mut total_bytes: u64 = 0;
     let mut count: u64 = 0;
@@ -208,7 +218,7 @@ pub fn capture_messages(
         created_at,
     };
     let manifest_bytes = serde_json::to_vec_pretty(&manifest)?;
-    let mut tmp_manifest = NamedTempFile::new_in(fixtures_dir)?;
+    let mut tmp_manifest = NamedTempFile::new_in(fixture_dir)?;
     tmp_manifest.write_all(&manifest_bytes)?;
     tmp_manifest.write_all(b"\n")?;
     tmp_manifest.flush()?;
@@ -222,8 +232,7 @@ pub fn capture_messages(
 
 pub fn verify_and_load(fixtures_dir: &Path, name: &str) -> Result<(FixtureManifest, Vec<Message>)> {
     let safe_name = sanitize_name(name);
-    let ndjson_path = fixtures_dir.join(format!("{safe_name}.ndjson"));
-    let manifest_path = fixtures_dir.join(format!("{safe_name}.manifest.json"));
+    let (ndjson_path, manifest_path) = resolve_existing_fixture_paths(fixtures_dir, &safe_name);
     if !ndjson_path.exists() || !manifest_path.exists() {
         return Err(FixtureError::NotFound(safe_name));
     }
@@ -377,6 +386,19 @@ fn sanitize_name(name: &str) -> String {
 }
 
 pub fn fixture_paths(fixtures_dir: &Path, name: &str) -> (PathBuf, PathBuf) {
+    let s = sanitize_name(name);
+    let folder = fixtures_dir.join(&s);
+    (
+        folder.join(format!("{s}.ndjson")),
+        folder.join(format!("{s}.manifest.json")),
+    )
+}
+
+pub fn resolve_existing_fixture_paths(fixtures_dir: &Path, name: &str) -> (PathBuf, PathBuf) {
+    let (folder_ndjson, folder_manifest) = fixture_paths(fixtures_dir, name);
+    if folder_ndjson.exists() || folder_manifest.exists() {
+        return (folder_ndjson, folder_manifest);
+    }
     let s = sanitize_name(name);
     (
         fixtures_dir.join(format!("{s}.ndjson")),
