@@ -5,6 +5,19 @@ import { extractErrorMessage, useAppStore } from "../../stores/useAppStore";
 import type { ConnectedSessionInfo, FixtureSummary } from "../../types/streamhive";
 import { formatBytes } from "../../utils/payload";
 
+function makeFixtureName(resourceName?: string): string {
+  const base = (resourceName || "capture")
+    .replace(/[^a-zA-Z0-9_-]+/g, "-")
+    .replace(/^-+|-+$/g, "")
+    .slice(0, 32) || "capture";
+  const now = new Date();
+  const pad = (n: number) => String(n).padStart(2, "0");
+  const stamp = `${now.getFullYear()}${pad(now.getMonth() + 1)}${pad(now.getDate())}-${pad(
+    now.getHours()
+  )}${pad(now.getMinutes())}${pad(now.getSeconds())}`;
+  return `${base}-${stamp}`;
+}
+
 export function FixturesTab({ session }: { session: ConnectedSessionInfo }) {
   const { resourcesByConn, selectedResourceId, selectResource, setError, setStatus } =
     useAppStore();
@@ -15,14 +28,16 @@ export function FixturesTab({ session }: { session: ConnectedSessionInfo }) {
       r.name !== "_schemas" &&
       !r.name.startsWith("_confluent")
   );
-  const effectiveResourceId =
-    (selectedResourceId && resources.some((r) => r.id === selectedResourceId)
-      ? selectedResourceId
-      : resources[0]?.id) ?? null;
+  const selectedRes =
+    (selectedResourceId && resources.find((r) => r.id === selectedResourceId)) ||
+    resources[0] ||
+    null;
+  const effectiveResourceId = selectedRes?.id ?? null;
 
   const [fixtures, setFixtures] = useState<FixtureSummary[]>([]);
-  const [captureName, setCaptureName] = useState("capture-sample");
+  const [captureName, setCaptureName] = useState(() => makeFixtureName(selectedRes?.name));
   const [maxMsgs, setMaxMsgs] = useState(200);
+  const [notice, setNotice] = useState<{ kind: "ok" | "error"; text: string } | null>(null);
 
   const refresh = async () => {
     try {
@@ -37,56 +52,67 @@ export function FixturesTab({ session }: { session: ConnectedSessionInfo }) {
     refresh();
   }, []);
 
+  useEffect(() => {
+    setCaptureName(makeFixtureName(selectedRes?.name));
+  }, [effectiveResourceId]);
+
   const handleCapture = async () => {
     if (!effectiveResourceId || !captureName.trim()) return;
+    const name = captureName.trim();
+    if (fixtures.some((f) => f.name === name)) {
+      setNotice({
+        kind: "error",
+        text: `Fixture '${name}.ndjson' already exists. Choose a different name.`,
+      });
+      return;
+    }
     try {
       const m = await api.captureFixture(
         session.connection_id,
         effectiveResourceId,
-        captureName.trim(),
+        name,
         maxMsgs
       );
-      if (m.message_count === 0) {
-        setStatus(
-          `Captured 0 messages from '${effectiveResourceId}' (resource is empty)`
-        );
-      } else {
-        setStatus(
-          `Captured ${m.message_count} messages from '${effectiveResourceId}' (${formatBytes(
-            m.byte_size
-          )})`
-        );
-      }
+      const msg =
+        m.message_count === 0
+          ? `Captured 0 messages from '${selectedRes?.name ?? effectiveResourceId}' (resource is empty)`
+          : `Captured ${m.message_count} messages into '${name}.ndjson' (${formatBytes(
+              m.byte_size
+            )})`;
+      setStatus(msg);
+      setNotice({ kind: "ok", text: msg });
+      setCaptureName(makeFixtureName(selectedRes?.name));
       await refresh();
     } catch (e) {
-      setError(extractErrorMessage(e));
+      const err = extractErrorMessage(e);
+      setError(err);
+      setNotice({ kind: "error", text: `Capture failed: ${err}` });
     }
   };
 
   const handleVerify = async (name: string) => {
     try {
       const m = await api.verifyFixture(name);
-      setStatus(`Verified '${name}' (${m.message_count} records, SHA-256 ok)`);
+      const msg = `Verified '${name}.ndjson' (${m.message_count} records, SHA-256 ok)`;
+      setStatus(msg);
+      setNotice({ kind: "ok", text: msg });
     } catch (e) {
-      setError(extractErrorMessage(e));
+      const err = extractErrorMessage(e);
+      setError(err);
+      setNotice({ kind: "error", text: `Verification failed: ${err}` });
     }
   };
 
   const handleDownload = async (name: string) => {
     try {
-      const content = await api.readFixtureNdjson(name);
-      const blob = new Blob([content], { type: "application/x-ndjson" });
-      const url = URL.createObjectURL(blob);
-      const a = document.createElement("a");
-      a.href = url;
-      a.download = `${name}.ndjson`;
-      document.body.appendChild(a);
-      a.click();
-      a.remove();
-      URL.revokeObjectURL(url);
-      setStatus(`Downloaded '${name}.ndjson'`);
+      const savedPath = await api.exportFixtureNdjson(name);
+      const msg = `Downloaded '${name}.ndjson' to ${savedPath}`;
+      setStatus(msg);
+      setNotice({ kind: "ok", text: msg });
     } catch (e) {
-      setError(extractErrorMessage(e));
+      const err = extractErrorMessage(e);
+      setError(err);
+      setNotice({ kind: "error", text: `Download failed: ${err}` });
     }
   };
 
@@ -111,7 +137,7 @@ export function FixturesTab({ session }: { session: ConnectedSessionInfo }) {
         </select>
         <input
           className="input mono"
-          style={{ width: 160 }}
+          style={{ width: 230 }}
           value={captureName}
           onChange={(e) => setCaptureName(e.target.value)}
           placeholder="fixture-name"
@@ -137,6 +163,24 @@ export function FixturesTab({ session }: { session: ConnectedSessionInfo }) {
           <RefreshCw size={13} /> Refresh
         </button>
       </div>
+
+      {notice && (
+        <div
+          className={`banner ${notice.kind === "error" ? "banner-error" : ""}`}
+          style={
+            notice.kind === "ok"
+              ? { background: "rgba(16, 185, 129, 0.12)", color: "#6ee7b7" }
+              : undefined
+          }
+        >
+          <span className="truncate" title={notice.text}>
+            {notice.text}
+          </span>
+          <button className="btn-icon" onClick={() => setNotice(null)}>
+            ×
+          </button>
+        </div>
+      )}
 
       <div className="tab-scroll">
         {fixtures.length === 0 ? (

@@ -739,14 +739,43 @@ pub fn verify_fixture(
 }
 
 #[tauri::command]
-pub fn read_fixture_ndjson(
+pub fn export_fixture_ndjson(
+    app: tauri::AppHandle,
     state: State<'_, AppState>,
     name: String,
 ) -> connector_sdk::Result<String> {
+    use tauri::Manager;
     let dir = state.workspace.read().unwrap().fixtures_dir();
     let (ndjson_path, _) = fixtures::fixture_paths(&dir, &name);
-    std::fs::read_to_string(&ndjson_path)
-        .map_err(|e| ConnectorError::new(ConnectorErrorKind::NotFound, e.to_string()))
+    if !ndjson_path.exists() {
+        return Err(ConnectorError::new(
+            ConnectorErrorKind::NotFound,
+            format!("Fixture '{name}.ndjson' not found"),
+        ));
+    }
+    let downloads_dir = app.path().download_dir().map_err(|e| {
+        ConnectorError::new(
+            ConnectorErrorKind::Other,
+            format!("Could not locate Downloads folder: {e}"),
+        )
+    })?;
+    std::fs::create_dir_all(&downloads_dir)
+        .map_err(|e| ConnectorError::new(ConnectorErrorKind::Other, e.to_string()))?;
+
+    let file_stem = ndjson_path
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or("fixture");
+    let mut dest = downloads_dir.join(format!("{file_stem}.ndjson"));
+    let mut counter = 1usize;
+    while dest.exists() {
+        dest = downloads_dir.join(format!("{file_stem}-{counter}.ndjson"));
+        counter += 1;
+    }
+
+    std::fs::copy(&ndjson_path, &dest)
+        .map_err(|e| ConnectorError::new(ConnectorErrorKind::Other, e.to_string()))?;
+    Ok(dest.to_string_lossy().to_string())
 }
 
 #[tauri::command]

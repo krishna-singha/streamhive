@@ -271,8 +271,8 @@ export const api = {
   verifyFixture: (name: string) =>
     invoke<import("../types/streamhive").FixtureManifest>("verify_fixture", { name }),
 
-  readFixtureNdjson: (name: string) =>
-    invoke<string>("read_fixture_ndjson", { name }),
+  exportFixtureNdjson: (name: string) =>
+    invoke<string>("export_fixture_ndjson", { name }),
 
   replayFixture: (
     connectionId: string,
