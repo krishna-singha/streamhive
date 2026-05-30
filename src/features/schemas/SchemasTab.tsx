@@ -61,6 +61,7 @@ export function SchemasTab({ session }: { session: ConnectedSessionInfo }) {
   const [regSubject, setRegSubject] = useState("");
   const [regFormat, setRegFormat] = useState<SchemaFormat>("AVRO");
   const [regBody, setRegBody] = useState(SCHEMA_TEMPLATES.AVRO);
+  const [regError, setRegError] = useState<string | null>(null);
 
   const refresh = async () => {
     setLoading(true);
@@ -109,19 +110,22 @@ export function SchemasTab({ session }: { session: ConnectedSessionInfo }) {
   const handleRegister = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!regSubject.trim() || !regBody.trim()) return;
+    setRegError(null);
     try {
+      const subject = regSubject.trim();
       const res = await api.registerSchema(session.connection_id, {
-        subject: regSubject.trim(),
+        subject,
         format: regFormat,
         schema: regBody,
       });
-      setStatus(`Registered '${regSubject.trim()}' (id: ${res.id})`);
+      setStatus(`Registered '${subject}' (id: ${res.id})`);
       setShowRegister(false);
-      setSelectedSubject(regSubject.trim());
+      setRegSubject("");
+      setSelectedSubject(subject);
       setSelectedVersion(null);
       await refresh();
     } catch (err) {
-      setError(extractErrorMessage(err));
+      setRegError(extractErrorMessage(err));
     }
   };
 
@@ -161,7 +165,13 @@ export function SchemasTab({ session }: { session: ConnectedSessionInfo }) {
           />
         </div>
         {!session.read_only && (
-          <button className="btn btn-primary" onClick={() => setShowRegister(true)}>
+          <button
+            className="btn btn-primary"
+            onClick={() => {
+              setRegError(null);
+              setShowRegister(true);
+            }}
+          >
             <Plus size={13} /> Register Schema
           </button>
         )}
@@ -287,6 +297,11 @@ export function SchemasTab({ session }: { session: ConnectedSessionInfo }) {
             style={{ display: "flex", flexDirection: "column", gap: 12 }}
           >
             <div style={{ fontSize: 14, fontWeight: 600 }}>Register Schema</div>
+            {regError && (
+              <div className="banner banner-error" style={{ borderRadius: 6 }}>
+                <span>{regError}</span>
+              </div>
+            )}
             <div>
               <div className="field-label">Subject</div>
               <input
