@@ -9,6 +9,36 @@ import type {
   SchemaSummary,
 } from "../../types/streamhive";
 
+const SCHEMA_TEMPLATES: Record<SchemaFormat, string> = {
+  AVRO: `{
+  "type": "record",
+  "name": "ExampleEvent",
+  "namespace": "com.example",
+  "fields": [
+    { "name": "id", "type": "string" },
+    { "name": "created_at", "type": "long" }
+  ]
+}`,
+  JSON: `{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "ExampleEvent",
+  "type": "object",
+  "properties": {
+    "id": { "type": "string" },
+    "created_at": { "type": "integer" }
+  },
+  "required": ["id"]
+}`,
+  PROTOBUF: `syntax = "proto3";
+
+package example;
+
+message ExampleEvent {
+  string id = 1;
+  int64 created_at = 2;
+}`,
+};
+
 function formatSchemaText(raw: string, format: SchemaFormat): string {
   if (format === "PROTOBUF") return raw;
   try {
@@ -30,9 +60,7 @@ export function SchemasTab({ session }: { session: ConnectedSessionInfo }) {
   const [showRegister, setShowRegister] = useState(false);
   const [regSubject, setRegSubject] = useState("");
   const [regFormat, setRegFormat] = useState<SchemaFormat>("AVRO");
-  const [regBody, setRegBody] = useState(
-    '{\n  "type": "record",\n  "name": "ExampleEvent",\n  "fields": [\n    { "name": "id", "type": "string" }\n  ]\n}'
-  );
+  const [regBody, setRegBody] = useState(SCHEMA_TEMPLATES.AVRO);
 
   const refresh = async () => {
     setLoading(true);
@@ -276,7 +304,14 @@ export function SchemasTab({ session }: { session: ConnectedSessionInfo }) {
                 className="select"
                 style={{ width: "100%" }}
                 value={regFormat}
-                onChange={(e) => setRegFormat(e.target.value as SchemaFormat)}
+                onChange={(e) => {
+                  const next = e.target.value as SchemaFormat;
+                  const isTemplate = Object.values(SCHEMA_TEMPLATES).includes(regBody.trim()) || !regBody.trim();
+                  setRegFormat(next);
+                  if (isTemplate) {
+                    setRegBody(SCHEMA_TEMPLATES[next]);
+                  }
+                }}
               >
                 <option value="AVRO">AVRO</option>
                 <option value="JSON">JSON</option>
@@ -284,7 +319,20 @@ export function SchemasTab({ session }: { session: ConnectedSessionInfo }) {
               </select>
             </div>
             <div>
-              <div className="field-label">Schema Definition</div>
+              <div
+                className="field-label"
+                style={{ justifyContent: "space-between", width: "100%" }}
+              >
+                <span>Schema Definition</span>
+                <button
+                  type="button"
+                  className="btn-icon"
+                  style={{ fontSize: 11, padding: "1px 4px" }}
+                  onClick={() => setRegBody(SCHEMA_TEMPLATES[regFormat])}
+                >
+                  Use {regFormat} template
+                </button>
+              </div>
               <textarea
                 className="textarea mono"
                 rows={10}
