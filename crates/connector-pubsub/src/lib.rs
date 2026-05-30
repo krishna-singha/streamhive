@@ -8,8 +8,9 @@ use connector_sdk::{
     Health, ItemOutcome, ItemResult, Message, MessagePage, MessagePosition, MessageRef, NewMessage,
     NodeRole, Page, PageRequest, PublishResult, Publisher, Resource, ResourceCreate,
     ResourceDelete, ResourceDetails, ResourceDiscovery, ResourceId, ResourceKind, ResourcePage,
-    ResourcePurge, RetryOptions, Secrets, StartPointKind, TailCapability, TailEvent, TailHandle, TailMode,
-    TailOptions, Tailer, Topology, TopologyKind, TopologyNode, TopologyProvider,
+    ResourcePurge, RetryOptions, SchemaDetails, SchemaFormat, SchemaRegistry, SchemaSummary,
+    Secrets, StartPointKind, TailCapability, TailEvent, TailHandle, TailMode, TailOptions, Tailer,
+    Topology, TopologyKind, TopologyNode, TopologyProvider,
 };
 use serde::Deserialize;
 use std::{collections::BTreeMap, sync::Arc, time::Duration};
@@ -227,7 +228,7 @@ impl Connector for PubSubConnector {
             failure_store: true,
             topology: true,
             jobs: false,
-            schemas: false,
+            schemas: true,
         }
     }
 
@@ -444,6 +445,9 @@ impl Connector for PubSubConnector {
         Some(self)
     }
     fn as_topology_provider(&self) -> Option<&dyn TopologyProvider> {
+        Some(self)
+    }
+    fn as_schema_registry(&self) -> Option<&dyn SchemaRegistry> {
         Some(self)
     }
 }
@@ -1204,5 +1208,171 @@ impl TopologyProvider for PubSubConnector {
             edges: vec![],
             metadata: BTreeMap::new(),
         })
+    }
+}
+
+
+#[derive(Deserialize)]
+struct PsSchema {
+    name: String,
+    #[serde(rename = "type")]
+    schema_type: Option<String>,
+    definition: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct PsSchemasResp {
+    #[serde(default)]
+    schemas: Vec<PsSchema>,
+}
+
+fn parse_ps_schema_format(raw: Option<&str>) -> SchemaFormat {
+    match raw.unwrap_or("AVRO").to_ascii_uppercase().as_str() {
+        "PROTOCOL_BUFFER" | "PROTOBUF" => SchemaFormat::Protobuf,
+        _ => SchemaFormat::Avro,
+    }
+}
+
+fn ps_schema_short_name(full: &str) -> String {
+    full.rsplit('/').next().unwrap_or(full).to_string()
+}
+
+#[async_trait]
+impl SchemaRegistry for PubSubConnector {
+    async fn list_schemas(&self) -> connector_sdk::Result<Vec<SchemaSummary>> {
+        let url = self.url(&format!("projects/{}/schemas?view=FULL", self.project_id));
+        let resp = self
+            .apply_auth(self.http.get(&url))
+            .send()
+            .await
+            .map_err(|e| ConnectorError::new(ConnectorErrorKind::Connection, e.to_string()))?;
+        if resp.status() == reqwest::StatusCode::NOT_FOUND
+            || resp.status() == reqwest::StatusCode::NOT_IMPLEMENTED
+        {
+            return Ok(Vec::new());
+        }
+        if !resp.status().is_success() {
+            let status = resp.status();
+            let body = resp.text().await.unwrap_or_default();
+            return Err(ConnectorError::new(
+                ConnectorErrorKind::Broker,
+                format!("Pub/Sub Schemas HTTP {status}: {body}"),
+            ));
+        }
+        let body: PsSchemasResp = resp
+            .json()
+            .await
+            .map_err(|e| ConnectorError::new(ConnectorErrorKind::Broker, e.to_string()))?;
+        let mut out: Vec<SchemaSummary> = body
+            .schemas
+            .into_iter()
+            .enumerate()
+            .map(|(i, s)| SchemaSummary {
+                subject: ps_schema_short_name(&s.name),
+                latest_version: 1,
+                id: (i + 1) as i32,
+                format: parse_ps_schema_format(s.schema_type.as_deref()),
+                versions: vec![1],
+            })
+            .collect();
+        out.sort_by(|a, b| a.subject.cmp(&b.subject));
+        Ok(out)
+    }
+
+    async fn describe_schema(
+        &self,
+        subject: &str,
+        _version: Option<i32>,
+    ) -> connector_sdk::Result<SchemaDetails> {
+        let url = self.url(&format!(
+            "projects/{}/schemas/{subject}?view=FULL",
+            self.project_id
+        ));
+        let resp = self
+            .apply_auth(self.http.get(&url))
+            .send()
+            .await
+            .map_err(|e| ConnectorError::new(ConnectorErrorKind::Connection, e.to_string()))?;
+        if !resp.status().is_success() {
+            let status = resp.status();
+            let body = resp.text().await.unwrap_or_default();
+            return Err(ConnectorError::new(
+                ConnectorErrorKind::Broker,
+                format!("Pub/Sub Schema describe HTTP {status}: {body}"),
+            ));
+        }
+        let s: PsSchema = resp
+            .json()
+            .await
+            .map_err(|e| ConnectorError::new(ConnectorErrorKind::Broker, e.to_string()))?;
+        Ok(SchemaDetails {
+            subject: ps_schema_short_name(&s.name),
+            version: 1,
+            id: 1,
+            format: parse_ps_schema_format(s.schema_type.as_deref()),
+            schema: s.definition.unwrap_or_default(),
+            compatibility: None,
+            references: vec![],
+        })
+    }
+
+    async fn register_schema(
+        &self,
+        request: connector_sdk::RegisterSchemaRequest,
+    ) -> connector_sdk::Result<connector_sdk::RegisterSchemaResult> {
+        let url = self.url(&format!(
+            "projects/{}/schemas?schemaId={}",
+            self.project_id, request.subject
+        ));
+        let schema_type = match request.format {
+            SchemaFormat::Protobuf => "PROTOCOL_BUFFER",
+            _ => "AVRO",
+        };
+        let payload = serde_json::json!({
+            "type": schema_type,
+            "definition": request.schema,
+        });
+        let resp = self
+            .apply_auth(self.http.post(&url).json(&payload))
+            .send()
+            .await
+            .map_err(|e| ConnectorError::new(ConnectorErrorKind::Connection, e.to_string()))?;
+        if !resp.status().is_success() {
+            let status = resp.status();
+            let body = resp.text().await.unwrap_or_default();
+            return Err(ConnectorError::new(
+                ConnectorErrorKind::InvalidRequest,
+                format!("Pub/Sub Schema create HTTP {status}: {body}"),
+            ));
+        }
+        Ok(connector_sdk::RegisterSchemaResult {
+            id: 1,
+            version: Some(1),
+        })
+    }
+
+    async fn delete_schema(&self, subject: &str) -> connector_sdk::Result<Vec<i32>> {
+        let url = self.url(&format!("projects/{}/schemas/{subject}", self.project_id));
+        let resp = self
+            .apply_auth(self.http.delete(&url))
+            .send()
+            .await
+            .map_err(|e| ConnectorError::new(ConnectorErrorKind::Connection, e.to_string()))?;
+        if !resp.status().is_success() {
+            let status = resp.status();
+            let body = resp.text().await.unwrap_or_default();
+            return Err(ConnectorError::new(
+                ConnectorErrorKind::Broker,
+                format!("Pub/Sub Schema delete HTTP {status}: {body}"),
+            ));
+        }
+        Ok(vec![1])
+    }
+
+    async fn get_schema_by_id(&self, id: i32) -> connector_sdk::Result<SchemaDetails> {
+        Err(ConnectorError::new(
+            ConnectorErrorKind::Unsupported,
+            format!("Pub/Sub Schemas are addressed by subject name rather than numeric id ({id})"),
+        ))
     }
 }
