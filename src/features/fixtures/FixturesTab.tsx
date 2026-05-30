@@ -1,15 +1,16 @@
 import { useEffect, useState } from "react";
-import { CheckCircle2, Download, RefreshCw, Save } from "lucide-react";
+import { CheckCircle2, Download, RefreshCw, Save, Trash2 } from "lucide-react";
 import { api } from "../../api/client";
 import { extractErrorMessage, useAppStore } from "../../stores/useAppStore";
 import type { ConnectedSessionInfo, FixtureSummary } from "../../types/streamhive";
 import { formatBytes } from "../../utils/payload";
 
 function makeFixtureName(resourceName?: string): string {
-  const base = (resourceName || "capture")
-    .replace(/[^a-zA-Z0-9_-]+/g, "-")
-    .replace(/^-+|-+$/g, "")
-    .slice(0, 32) || "capture";
+  const base =
+    (resourceName || "capture")
+      .replace(/[^a-zA-Z0-9_-]+/g, "-")
+      .replace(/^-+|-+$/g, "")
+      .slice(0, 32) || "capture";
   const now = new Date();
   const pad = (n: number) => String(n).padStart(2, "0");
   const stamp = `${now.getFullYear()}${pad(now.getMonth() + 1)}${pad(now.getDate())}-${pad(
@@ -49,12 +50,17 @@ export function FixturesTab({ session }: { session: ConnectedSessionInfo }) {
   };
 
   useEffect(() => {
+    setNotice(null);
     refresh();
-  }, []);
+  }, [session.connection_id]);
 
   useEffect(() => {
     setCaptureName(makeFixtureName(selectedRes?.name));
   }, [effectiveResourceId]);
+
+  const brokerFixtures = fixtures.filter(
+    (f) => f.connector === session.metadata.kind
+  );
 
   const handleCapture = async () => {
     if (!effectiveResourceId || !captureName.trim()) return;
@@ -76,9 +82,7 @@ export function FixturesTab({ session }: { session: ConnectedSessionInfo }) {
       const msg =
         m.message_count === 0
           ? `Captured 0 messages from '${selectedRes?.name ?? effectiveResourceId}' (resource is empty)`
-          : `Captured ${m.message_count} messages into '${name}.ndjson' (${formatBytes(
-              m.byte_size
-            )})`;
+          : `Captured ${m.message_count} messages into '${name}/' (${formatBytes(m.byte_size)})`;
       setStatus(msg);
       setNotice({ kind: "ok", text: msg });
       setCaptureName(makeFixtureName(selectedRes?.name));
@@ -113,6 +117,20 @@ export function FixturesTab({ session }: { session: ConnectedSessionInfo }) {
       const err = extractErrorMessage(e);
       setError(err);
       setNotice({ kind: "error", text: `Download failed: ${err}` });
+    }
+  };
+
+  const handleDelete = async (name: string) => {
+    try {
+      await api.deleteFixture(name);
+      const msg = `Deleted fixture '${name}'`;
+      setStatus(msg);
+      setNotice({ kind: "ok", text: msg });
+      await refresh();
+    } catch (e) {
+      const err = extractErrorMessage(e);
+      setError(err);
+      setNotice({ kind: "error", text: `Delete failed: ${err}` });
     }
   };
 
@@ -183,12 +201,12 @@ export function FixturesTab({ session }: { session: ConnectedSessionInfo }) {
       )}
 
       <div className="tab-scroll">
-        {fixtures.length === 0 ? (
+        {brokerFixtures.length === 0 ? (
           <div className="empty-state">
-            No NDJSON fixtures captured yet. Select a resource and click Capture.
+            No {session.metadata.display_name} fixtures captured yet. Select a resource and click Capture.
           </div>
         ) : (
-          fixtures.map((f) => (
+          brokerFixtures.map((f) => (
             <div
               key={f.name}
               className="card"
@@ -196,10 +214,17 @@ export function FixturesTab({ session }: { session: ConnectedSessionInfo }) {
             >
               <div>
                 <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
-                  <span className="mono" style={{ fontWeight: 600 }}>{f.name}.ndjson</span>
+                  <span className="mono" style={{ fontWeight: 600 }}>
+                    {f.name}.ndjson
+                  </span>
                   <span className={`badge ${f.status === "valid" ? "badge-green" : "badge-red"}`}>
                     {f.status}
                   </span>
+                  {f.resource && (
+                    <span className="badge mono" style={{ fontSize: 10 }}>
+                      {f.resource}
+                    </span>
+                  )}
                 </div>
                 <div style={{ fontSize: 12, color: "var(--text-muted)", marginTop: 2 }}>
                   {f.message_count ?? "?"} messages •{" "}
@@ -212,6 +237,9 @@ export function FixturesTab({ session }: { session: ConnectedSessionInfo }) {
                 </button>
                 <button className="btn btn-primary" onClick={() => handleDownload(f.name)}>
                   <Download size={13} /> Download
+                </button>
+                <button className="btn btn-danger" onClick={() => handleDelete(f.name)}>
+                  <Trash2 size={13} /> Delete
                 </button>
               </div>
             </div>

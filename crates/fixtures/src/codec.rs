@@ -57,6 +57,10 @@ pub struct FixtureManifest {
     pub message_count: u64,
     pub byte_size: u64,
     pub created_at: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub connector: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resource: Option<String>,
 }
 
 pub fn compute_record_sha256(

@@ -56,6 +56,10 @@ pub struct FixtureSummary {
     pub message_count: Option<u64>,
     pub byte_size: Option<u64>,
     pub created_at: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub connector: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resource: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -101,6 +105,8 @@ fn summarize_fixture(stem: String, manifest_path: &Path) -> FixtureSummary {
                     message_count: Some(m.message_count),
                     byte_size: Some(m.byte_size),
                     created_at: Some(m.created_at),
+                    connector: m.connector,
+                    resource: m.resource,
                 };
             }
         }
@@ -110,6 +116,8 @@ fn summarize_fixture(stem: String, manifest_path: &Path) -> FixtureSummary {
             message_count: None,
             byte_size: None,
             created_at: None,
+            connector: None,
+            resource: None,
         }
     } else {
         FixtureSummary {
@@ -118,6 +126,8 @@ fn summarize_fixture(stem: String, manifest_path: &Path) -> FixtureSummary {
             message_count: None,
             byte_size: None,
             created_at: None,
+            connector: None,
+            resource: None,
         }
     }
 }
@@ -216,6 +226,8 @@ pub fn capture_messages(
         message_count: count,
         byte_size: total_bytes,
         created_at,
+        connector: Some(connector.to_string()),
+        resource: Some(resource.to_string()),
     };
     let manifest_bytes = serde_json::to_vec_pretty(&manifest)?;
     let mut tmp_manifest = NamedTempFile::new_in(fixture_dir)?;
@@ -383,6 +395,30 @@ fn sanitize_name(name: &str) -> String {
     } else {
         trimmed.to_string()
     }
+}
+
+pub fn delete_fixture(fixtures_dir: &Path, name: &str) -> Result<()> {
+    let s = sanitize_name(name);
+    let mut removed = false;
+    let folder = fixtures_dir.join(&s);
+    if folder.is_dir() {
+        fs::remove_dir_all(&folder)?;
+        removed = true;
+    }
+    let flat_ndjson = fixtures_dir.join(format!("{s}.ndjson"));
+    if flat_ndjson.exists() {
+        fs::remove_file(&flat_ndjson)?;
+        removed = true;
+    }
+    let flat_manifest = fixtures_dir.join(format!("{s}.manifest.json"));
+    if flat_manifest.exists() {
+        fs::remove_file(&flat_manifest)?;
+        removed = true;
+    }
+    if !removed {
+        return Err(FixtureError::NotFound(s));
+    }
+    Ok(())
 }
 
 pub fn fixture_paths(fixtures_dir: &Path, name: &str) -> (PathBuf, PathBuf) {

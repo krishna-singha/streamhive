@@ -779,6 +779,13 @@ pub fn export_fixture_ndjson(
 }
 
 #[tauri::command]
+pub fn delete_fixture(state: State<'_, AppState>, name: String) -> connector_sdk::Result<()> {
+    let dir = state.workspace.read().unwrap().fixtures_dir();
+    fixtures::delete_fixture(&dir, &name)
+        .map_err(|e| ConnectorError::new(ConnectorErrorKind::NotFound, e.to_string()))
+}
+
+#[tauri::command]
 pub async fn replay_fixture(
     state: State<'_, AppState>,
     connection_id: String,

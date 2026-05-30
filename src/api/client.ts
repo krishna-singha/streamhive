@@ -274,6 +274,9 @@ export const api = {
   exportFixtureNdjson: (name: string) =>
     invoke<string>("export_fixture_ndjson", { name }),
 
+  deleteFixture: (name: string) =>
+    invoke<void>("delete_fixture", { name }),
+
   replayFixture: (
     connectionId: string,
     target: string,

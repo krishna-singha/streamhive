@@ -420,6 +420,8 @@ export interface FixtureSummary {
   message_count?: number | null;
   byte_size?: number | null;
   created_at?: string | null;
+  connector?: string | null;
+  resource?: string | null;
 }
 
 export interface FixtureManifest {
@@ -429,6 +431,8 @@ export interface FixtureManifest {
   message_count: number;
   byte_size: number;
   created_at: string;
+  connector?: string | null;
+  resource?: string | null;
 }
 
 export interface ReplayOptions {
