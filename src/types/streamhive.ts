@@ -143,6 +143,7 @@ export interface CapabilitySet {
   failure_store: boolean;
   topology: boolean;
   jobs: boolean;
+  schemas?: boolean;
 }
 
 export interface ConnectorMetadata {
@@ -450,4 +451,41 @@ export interface ReplayReport {
   sent: number;
   failed: number;
   dry_run: boolean;
+}
+
+export type SchemaFormat = "AVRO" | "JSON" | "PROTOBUF";
+
+export interface SchemaReference {
+  name: string;
+  subject: string;
+  version: number;
+}
+
+export interface SchemaSummary {
+  subject: string;
+  latest_version: number;
+  id: number;
+  format: SchemaFormat;
+  versions: number[];
+}
+
+export interface SchemaDetails {
+  subject: string;
+  version: number;
+  id: number;
+  format: SchemaFormat;
+  schema: string;
+  compatibility?: string | null;
+  references: SchemaReference[];
+}
+
+export interface RegisterSchemaRequest {
+  subject: string;
+  format: SchemaFormat;
+  schema: string;
+}
+
+export interface RegisterSchemaResult {
+  id: number;
+  version?: number | null;
 }

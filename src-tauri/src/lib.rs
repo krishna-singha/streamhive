@@ -74,6 +74,11 @@ pub fn run() {
             commands::export_fixture_ndjson,
             commands::delete_fixture,
             commands::replay_fixture,
+            commands::list_schemas,
+            commands::describe_schema,
+            commands::register_schema,
+            commands::delete_schema,
+            commands::get_schema_by_id,
         ])
         .run(tauri::generate_context!())
         .expect("error while running StreamHive");

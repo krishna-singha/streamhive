@@ -638,6 +638,7 @@ export function ConnectionModal() {
                     </div>
                   </>
                 )}
+                {fieldByKey("schema_registry_url") && renderField(fieldByKey("schema_registry_url")!)}
               </>
             )}
 

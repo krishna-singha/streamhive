@@ -71,6 +71,8 @@ pub struct CapabilitySet {
     pub failure_store: bool,
     pub topology: bool,
     pub jobs: bool,
+    #[serde(default)]
+    pub schemas: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

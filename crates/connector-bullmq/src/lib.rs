@@ -204,6 +204,7 @@ impl Connector for BullMqConnector {
             failure_store: true,
             topology: true,
             jobs: true,
+            schemas: false,
         }
     }
 

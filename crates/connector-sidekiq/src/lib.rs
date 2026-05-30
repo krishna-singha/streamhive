@@ -117,6 +117,7 @@ impl Connector for SidekiqConnector {
             failure_store: true,
             topology: true,
             jobs: true,
+            schemas: false,
         }
     }
 

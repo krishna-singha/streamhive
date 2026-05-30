@@ -4,6 +4,7 @@ import {
   Archive,
   Database,
   Edit2,
+  FileCode2,
   Folder,
   ListTree,
   Lock,
@@ -28,6 +29,7 @@ import { FixturesTab } from "./features/fixtures/FixturesTab";
 import { MessagesTab } from "./features/messages/MessagesTab";
 import { OverviewTab } from "./features/overview/OverviewTab";
 import { ResourcesTab } from "./features/resources/ResourcesTab";
+import { SchemasTab } from "./features/schemas/SchemasTab";
 import { TailTab } from "./features/tail/TailTab";
 import { TopologyTab } from "./features/topology/TopologyTab";
 import { extractErrorMessage, type MainTabId, useAppStore } from "./stores/useAppStore";
@@ -105,6 +107,9 @@ export function App() {
     if (caps.browse || caps.publish) {
       tabs.push({ id: "fixtures", label: "Fixtures", icon: <Archive size={13} /> });
     }
+    if (caps.schemas) {
+      tabs.push({ id: "schemas", label: "Schemas", icon: <FileCode2 size={13} /> });
+    }
     return tabs;
   }, [activeSession, resourceNavLabel]);
 
@@ -121,7 +126,7 @@ export function App() {
       } else if (key === "r" && activeSession) {
         e.preventDefault();
         loadResources(activeSession.connection_id);
-      } else if (key >= "1" && key <= "8" && availableTabs.length > 0) {
+      } else if (key >= "1" && key <= "9" && availableTabs.length > 0) {
         const idx = Number(key) - 1;
         if (availableTabs[idx]) {
           e.preventDefault();
@@ -338,6 +343,7 @@ export function App() {
             {activeTab === "failures" && <FailuresTab session={activeSession} />}
             {activeTab === "topology" && <TopologyTab session={activeSession} />}
             {activeTab === "fixtures" && <FixturesTab session={activeSession} />}
+            {activeTab === "schemas" && <SchemasTab session={activeSession} />}
           </div>
         )}
       </main>

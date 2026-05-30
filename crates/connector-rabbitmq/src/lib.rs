@@ -465,6 +465,7 @@ impl Connector for RabbitMqConnector {
             failure_store: self.management_url.is_some(),
             topology: self.management_url.is_some(),
             jobs: false,
+            schemas: false,
         }
     }
 

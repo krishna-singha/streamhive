@@ -8,12 +8,13 @@ use connector_sdk::{
     FailedItem, FailedPage, FailureMapping, FailureStore, FailureStoreInfo, FieldKind,
     FilterCapability, Header, Health, ItemOutcome, ItemResult, Message, MessagePage,
     MessagePosition, MessageRef, NewMessage, NodeRole, OffsetResetTarget, OverviewData,
-    OverviewStat, OverviewTable, Page, PageRequest, PublishResult, Publisher, ResetOffsetsRequest,
-    Resource, ResourceCreate, ResourceDelete, ResourceDetails, ResourceDiscovery,
-    ResourceId, ResourceKind, ResourcePage, ResourcePurge, ResourceUpdate, RetryOptions, Secrets,
-    StartPoint,
-    StartPointKind, TailCapability, TailEvent, TailHandle, TailMode, TailOptions, Tailer,
-    Topology, TopologyKind, TopologyNode, TopologyProvider, UpdateResource,
+    OverviewStat, OverviewTable, Page, PageRequest, PublishResult, Publisher, RegisterSchemaRequest,
+    RegisterSchemaResult, ResetOffsetsRequest, Resource, ResourceCreate, ResourceDelete,
+    ResourceDetails, ResourceDiscovery, ResourceId, ResourceKind, ResourcePage, ResourcePurge,
+    ResourceUpdate, RetryOptions, SchemaDetails, SchemaFormat, SchemaReference, SchemaRegistry,
+    SchemaSummary, Secrets, StartPoint, StartPointKind, TailCapability, TailEvent, TailHandle,
+    TailMode, TailOptions, Tailer, Topology, TopologyKind, TopologyNode, TopologyProvider,
+    UpdateResource,
 };
 use rdkafka::{
     admin::{
@@ -107,6 +108,16 @@ impl ConnectorFactory for KafkaConnectorFactory {
                     options: vec![],
                     help: None,
                 },
+                ConfigField {
+                    key: "schema_registry_url".into(),
+                    label: "Schema Registry URL".into(),
+                    kind: FieldKind::Text,
+                    required: false,
+                    default_value: None,
+                    placeholder: Some("http://127.0.0.1:8081".into()),
+                    options: vec![],
+                    help: Some("Optional Confluent / Redpanda Schema Registry endpoint".into()),
+                },
             ],
         }
     }
@@ -135,6 +146,13 @@ impl ConnectorFactory for KafkaConnectorFactory {
             .and_then(|v| v.as_str())
             .map(String::from);
         let password = secrets.get("password").map(String::from);
+        let schema_registry_url = config
+            .settings
+            .get("schema_registry_url")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(|s| s.trim_end_matches('/').to_string());
 
         let conn = KafkaConnector::new(
             bootstrap,
@@ -142,6 +160,7 @@ impl ConnectorFactory for KafkaConnectorFactory {
             sasl_mech,
             username,
             password,
+            schema_registry_url,
             config.failure_mappings.clone(),
         )?;
         Ok(Arc::new(conn))
@@ -180,6 +199,8 @@ pub struct KafkaConnector {
     sasl_mech: String,
     username: Option<String>,
     password: Option<String>,
+    schema_registry_url: Option<String>,
+    http: reqwest::Client,
     failure_mappings: Vec<FailureMapping>,
     admin: AdminClient<DefaultClientContext>,
     producer: FutureProducer,
@@ -208,6 +229,7 @@ impl KafkaConnector {
         sasl_mech: String,
         username: Option<String>,
         password: Option<String>,
+        schema_registry_url: Option<String>,
         failure_mappings: Vec<FailureMapping>,
     ) -> connector_sdk::Result<Self> {
         let mut cfg = ClientConfig::new();
@@ -229,12 +251,19 @@ impl KafkaConnector {
             .create()
             .map_err(|e| ConnectorError::new(ConnectorErrorKind::Connection, e.to_string()))?;
 
+        let http = reqwest::Client::builder()
+            .timeout(OP_TIMEOUT)
+            .build()
+            .unwrap_or_default();
+
         Ok(Self {
             bootstrap,
             protocol,
             sasl_mech,
             username,
             password,
+            schema_registry_url,
+            http,
             failure_mappings,
             admin,
             producer,
@@ -306,6 +335,7 @@ impl Connector for KafkaConnector {
             failure_store: true,
             topology: true,
             jobs: false,
+            schemas: self.schema_registry_url.is_some(),
         }
     }
 
@@ -996,6 +1026,9 @@ impl Connector for KafkaConnector {
     }
     fn as_topology_provider(&self) -> Option<&dyn TopologyProvider> {
         Some(self)
+    }
+    fn as_schema_registry(&self) -> Option<&dyn SchemaRegistry> {
+        self.schema_registry_url.as_ref().map(|_| self as &dyn SchemaRegistry)
     }
 }
 
@@ -1958,5 +1991,232 @@ fn borrowed_to_message<M: KafkaMessage>(m: &M) -> Message {
         timestamp: m.timestamp().to_millis(),
         position: Some(MessagePosition::Kafka { partition, offset }),
         metadata: BTreeMap::new(),
+    }
+}
+
+
+#[derive(serde::Deserialize)]
+struct SrVersionResp {
+    subject: Option<String>,
+    version: Option<i32>,
+    id: i32,
+    #[serde(rename = "schemaType")]
+    schema_type: Option<String>,
+    schema: String,
+    #[serde(default)]
+    references: Vec<SrRefResp>,
+}
+
+#[derive(serde::Deserialize)]
+struct SrRefResp {
+    name: String,
+    subject: String,
+    version: i32,
+}
+
+#[derive(serde::Deserialize)]
+struct SrConfigResp {
+    #[serde(rename = "compatibilityLevel")]
+    compatibility_level: Option<String>,
+}
+
+#[derive(serde::Deserialize)]
+struct SrRegisterResp {
+    id: i32,
+}
+
+fn parse_schema_format(raw: Option<&str>) -> SchemaFormat {
+    match raw.unwrap_or("AVRO").to_ascii_uppercase().as_str() {
+        "JSON" => SchemaFormat::Json,
+        "PROTOBUF" => SchemaFormat::Protobuf,
+        _ => SchemaFormat::Avro,
+    }
+}
+
+impl KafkaConnector {
+    fn sr_base(&self) -> connector_sdk::Result<&str> {
+        self.schema_registry_url.as_deref().ok_or_else(|| {
+            ConnectorError::new(
+                ConnectorErrorKind::Unsupported,
+                "Schema Registry URL is not configured on this Kafka connection",
+            )
+        })
+    }
+
+    async fn sr_get_json<T: serde::de::DeserializeOwned>(
+        &self,
+        path: &str,
+    ) -> connector_sdk::Result<T> {
+        let base = self.sr_base()?;
+        let url = format!("{base}{path}");
+        let resp = self
+            .http
+            .get(&url)
+            .send()
+            .await
+            .map_err(|e| ConnectorError::new(ConnectorErrorKind::Connection, e.to_string()))?;
+        if !resp.status().is_success() {
+            let status = resp.status();
+            let body = resp.text().await.unwrap_or_default();
+            return Err(ConnectorError::new(
+                ConnectorErrorKind::Broker,
+                format!("Schema Registry HTTP {status}: {body}"),
+            ));
+        }
+        resp.json::<T>()
+            .await
+            .map_err(|e| ConnectorError::new(ConnectorErrorKind::Broker, e.to_string()))
+    }
+}
+
+#[async_trait]
+impl SchemaRegistry for KafkaConnector {
+    async fn list_schemas(&self) -> connector_sdk::Result<Vec<SchemaSummary>> {
+        let subjects: Vec<String> = self.sr_get_json("/subjects").await?;
+        let mut out = Vec::with_capacity(subjects.len());
+        for subject in subjects {
+            let versions_path = format!("/subjects/{subject}/versions");
+            let latest_path = format!("/subjects/{subject}/versions/latest");
+            let versions: Vec<i32> = self.sr_get_json(&versions_path).await.unwrap_or_default();
+            if let Ok(latest) = self.sr_get_json::<SrVersionResp>(&latest_path).await {
+                out.push(SchemaSummary {
+                    subject,
+                    latest_version: latest.version.unwrap_or_else(|| *versions.last().unwrap_or(&1)),
+                    id: latest.id,
+                    format: parse_schema_format(latest.schema_type.as_deref()),
+                    versions,
+                });
+            }
+        }
+        out.sort_by(|a, b| a.subject.cmp(&b.subject));
+        Ok(out)
+    }
+
+    async fn describe_schema(
+        &self,
+        subject: &str,
+        version: Option<i32>,
+    ) -> connector_sdk::Result<SchemaDetails> {
+        let ver_seg = version
+            .map(|v| v.to_string())
+            .unwrap_or_else(|| "latest".into());
+        let path = format!("/subjects/{subject}/versions/{ver_seg}");
+        let resp: SrVersionResp = self.sr_get_json(&path).await?;
+
+        let compatibility = match self
+            .sr_get_json::<SrConfigResp>(&format!("/config/{subject}"))
+            .await
+        {
+            Ok(c) => c.compatibility_level,
+            Err(_) => self
+                .sr_get_json::<SrConfigResp>("/config")
+                .await
+                .ok()
+                .and_then(|c| c.compatibility_level),
+        };
+
+        Ok(SchemaDetails {
+            subject: resp.subject.unwrap_or_else(|| subject.to_string()),
+            version: resp.version.unwrap_or(version.unwrap_or(1)),
+            id: resp.id,
+            format: parse_schema_format(resp.schema_type.as_deref()),
+            schema: resp.schema,
+            compatibility,
+            references: resp
+                .references
+                .into_iter()
+                .map(|r| SchemaReference {
+                    name: r.name,
+                    subject: r.subject,
+                    version: r.version,
+                })
+                .collect(),
+        })
+    }
+
+    async fn register_schema(
+        &self,
+        request: RegisterSchemaRequest,
+    ) -> connector_sdk::Result<RegisterSchemaResult> {
+        let base = self.sr_base()?;
+        let url = format!("{base}/subjects/{}/versions", request.subject);
+        let schema_type = match request.format {
+            SchemaFormat::Avro => "AVRO",
+            SchemaFormat::Json => "JSON",
+            SchemaFormat::Protobuf => "PROTOBUF",
+        };
+        let payload = serde_json::json!({
+            "schema": request.schema,
+            "schemaType": schema_type,
+        });
+        let resp = self
+            .http
+            .post(&url)
+            .header("Content-Type", "application/vnd.schemaregistry.v1+json")
+            .json(&payload)
+            .send()
+            .await
+            .map_err(|e| ConnectorError::new(ConnectorErrorKind::Connection, e.to_string()))?;
+        if !resp.status().is_success() {
+            let status = resp.status();
+            let body = resp.text().await.unwrap_or_default();
+            return Err(ConnectorError::new(
+                ConnectorErrorKind::InvalidRequest,
+                format!("Schema registration failed (HTTP {status}): {body}"),
+            ));
+        }
+        let reg: SrRegisterResp = resp
+            .json()
+            .await
+            .map_err(|e| ConnectorError::new(ConnectorErrorKind::Broker, e.to_string()))?;
+        let version = self
+            .describe_schema(&request.subject, None)
+            .await
+            .ok()
+            .map(|d| d.version);
+        Ok(RegisterSchemaResult { id: reg.id, version })
+    }
+
+    async fn delete_schema(&self, subject: &str) -> connector_sdk::Result<Vec<i32>> {
+        let base = self.sr_base()?;
+        let url = format!("{base}/subjects/{subject}");
+        let resp = self
+            .http
+            .delete(&url)
+            .send()
+            .await
+            .map_err(|e| ConnectorError::new(ConnectorErrorKind::Connection, e.to_string()))?;
+        if !resp.status().is_success() {
+            let status = resp.status();
+            let body = resp.text().await.unwrap_or_default();
+            return Err(ConnectorError::new(
+                ConnectorErrorKind::Broker,
+                format!("Delete subject failed (HTTP {status}): {body}"),
+            ));
+        }
+        resp.json::<Vec<i32>>()
+            .await
+            .map_err(|e| ConnectorError::new(ConnectorErrorKind::Broker, e.to_string()))
+    }
+
+    async fn get_schema_by_id(&self, id: i32) -> connector_sdk::Result<SchemaDetails> {
+        let resp: SrVersionResp = self.sr_get_json(&format!("/schemas/ids/{id}")).await?;
+        Ok(SchemaDetails {
+            subject: resp.subject.unwrap_or_else(|| format!("schema-{id}")),
+            version: resp.version.unwrap_or(1),
+            id,
+            format: parse_schema_format(resp.schema_type.as_deref()),
+            schema: resp.schema,
+            compatibility: None,
+            references: resp
+                .references
+                .into_iter()
+                .map(|r| SchemaReference {
+                    name: r.name,
+                    subject: r.subject,
+                    version: r.version,
+                })
+                .collect(),
+        })
     }
 }

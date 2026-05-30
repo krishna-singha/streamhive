@@ -7,6 +7,7 @@ pub mod message;
 pub mod pagination;
 pub mod publish;
 pub mod resource;
+pub mod schema;
 pub mod tail;
 pub mod topology;
 
@@ -19,5 +20,6 @@ pub use message::*;
 pub use pagination::*;
 pub use publish::*;
 pub use resource::*;
+pub use schema::*;
 pub use tail::*;
 pub use topology::*;

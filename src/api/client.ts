@@ -277,6 +277,34 @@ export const api = {
   deleteFixture: (name: string) =>
     invoke<void>("delete_fixture", { name }),
 
+  listSchemas: (connectionId: string) =>
+    invoke<import("../types/streamhive").SchemaSummary[]>("list_schemas", { connectionId }),
+
+  describeSchema: (connectionId: string, subject: string, version?: number | null) =>
+    invoke<import("../types/streamhive").SchemaDetails>("describe_schema", {
+      connectionId,
+      subject,
+      version: version ?? null,
+    }),
+
+  registerSchema: (
+    connectionId: string,
+    request: import("../types/streamhive").RegisterSchemaRequest
+  ) =>
+    invoke<import("../types/streamhive").RegisterSchemaResult>("register_schema", {
+      connectionId,
+      request,
+    }),
+
+  deleteSchema: (connectionId: string, subject: string) =>
+    invoke<number[]>("delete_schema", { connectionId, subject }),
+
+  getSchemaById: (connectionId: string, id: number) =>
+    invoke<import("../types/streamhive").SchemaDetails>("get_schema_by_id", {
+      connectionId,
+      id,
+    }),
+
   replayFixture: (
     connectionId: string,
     target: string,

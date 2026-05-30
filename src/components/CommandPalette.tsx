@@ -3,6 +3,7 @@ import {
   Activity,
   Archive,
   Database,
+  FileCode2,
   ListTree,
   Network,
   Play,
@@ -64,6 +65,7 @@ export function CommandPalette({ onClose }: { onClose: () => void }) {
         { id: "failures", label: "Go to Dead Letters", enabled: caps.failure_store, icon: <ShieldAlert size={14} />, kbd: "⌘6" },
         { id: "topology", label: "Go to Topology", enabled: caps.topology, icon: <Network size={14} />, kbd: "⌘7" },
         { id: "fixtures", label: "Go to Fixtures", enabled: !!caps.browse || caps.publish, icon: <Archive size={14} />, kbd: "⌘8" },
+        { id: "schemas", label: "Go to Schemas", enabled: !!caps.schemas, icon: <FileCode2 size={14} />, kbd: "⌘9" },
       ];
       for (const t of tabDefs) {
         if (!t.enabled) continue;

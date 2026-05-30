@@ -444,6 +444,7 @@ impl Connector for SqsConnector {
             failure_store: true,
             topology: true,
             jobs: false,
+            schemas: false,
         }
     }
 

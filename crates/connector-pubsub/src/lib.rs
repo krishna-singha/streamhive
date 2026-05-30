@@ -227,6 +227,7 @@ impl Connector for PubSubConnector {
             failure_store: true,
             topology: true,
             jobs: false,
+            schemas: false,
         }
     }
 

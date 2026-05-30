@@ -167,6 +167,7 @@ impl Connector for NatsConnector {
             failure_store: !self.failure_mappings.is_empty(),
             topology: true,
             jobs: false,
+            schemas: false,
         }
     }
 

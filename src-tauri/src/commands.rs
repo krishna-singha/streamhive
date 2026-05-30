@@ -786,6 +786,82 @@ pub fn delete_fixture(state: State<'_, AppState>, name: String) -> connector_sdk
 }
 
 #[tauri::command]
+pub async fn list_schemas(
+    state: State<'_, AppState>,
+    connection_id: String,
+) -> connector_sdk::Result<Vec<connector_sdk::SchemaSummary>> {
+    let session = state.get_session(&connection_id)?;
+    let sr = session
+        .connector
+        .as_schema_registry()
+        .ok_or_else(|| ConnectorError::unsupported("schema_registry"))?;
+    with_timeout(REQUEST_TIMEOUT, sr.list_schemas()).await
+}
+
+#[tauri::command]
+pub async fn describe_schema(
+    state: State<'_, AppState>,
+    connection_id: String,
+    subject: String,
+    version: Option<i32>,
+) -> connector_sdk::Result<connector_sdk::SchemaDetails> {
+    let session = state.get_session(&connection_id)?;
+    let sr = session
+        .connector
+        .as_schema_registry()
+        .ok_or_else(|| ConnectorError::unsupported("schema_registry"))?;
+    with_timeout(REQUEST_TIMEOUT, sr.describe_schema(&subject, version)).await
+}
+
+#[tauri::command]
+pub async fn register_schema(
+    state: State<'_, AppState>,
+    connection_id: String,
+    request: connector_sdk::RegisterSchemaRequest,
+) -> connector_sdk::Result<connector_sdk::RegisterSchemaResult> {
+    let session = state.get_session(&connection_id)?;
+    if session.file.read_only {
+        return Err(ConnectorError::read_only("register_schema"));
+    }
+    let sr = session
+        .connector
+        .as_schema_registry()
+        .ok_or_else(|| ConnectorError::unsupported("schema_registry"))?;
+    with_timeout(REQUEST_TIMEOUT, sr.register_schema(request)).await
+}
+
+#[tauri::command]
+pub async fn delete_schema(
+    state: State<'_, AppState>,
+    connection_id: String,
+    subject: String,
+) -> connector_sdk::Result<Vec<i32>> {
+    let session = state.get_session(&connection_id)?;
+    if session.file.read_only {
+        return Err(ConnectorError::read_only("delete_schema"));
+    }
+    let sr = session
+        .connector
+        .as_schema_registry()
+        .ok_or_else(|| ConnectorError::unsupported("schema_registry"))?;
+    with_timeout(REQUEST_TIMEOUT, sr.delete_schema(&subject)).await
+}
+
+#[tauri::command]
+pub async fn get_schema_by_id(
+    state: State<'_, AppState>,
+    connection_id: String,
+    id: i32,
+) -> connector_sdk::Result<connector_sdk::SchemaDetails> {
+    let session = state.get_session(&connection_id)?;
+    let sr = session
+        .connector
+        .as_schema_registry()
+        .ok_or_else(|| ConnectorError::unsupported("schema_registry"))?;
+    with_timeout(REQUEST_TIMEOUT, sr.get_schema_by_id(id)).await
+}
+
+#[tauri::command]
 pub async fn replay_fixture(
     state: State<'_, AppState>,
     connection_id: String,

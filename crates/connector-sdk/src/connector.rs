@@ -9,6 +9,7 @@ use crate::{
         ConfigEntry, CreateResource, Metadata, Resource, ResourceDetails, ResourceId,
         UpdateResource,
     },
+    schema::SchemaRegistry,
     tail::Tailer,
     topology::TopologyProvider,
 };
@@ -308,6 +309,9 @@ pub trait Connector: Send + Sync {
         None
     }
     fn as_topology_provider(&self) -> Option<&dyn TopologyProvider> {
+        None
+    }
+    fn as_schema_registry(&self) -> Option<&dyn SchemaRegistry> {
         None
     }
 }
